@@ -1,0 +1,88 @@
+"""Incremental scalar-metric storage."""
+
+from __future__ import annotations
+
+import csv
+import math
+from pathlib import Path
+from typing import Any
+
+METRIC_FIELDS = (
+    "environment_step",
+    "update_step",
+    "critic_updates",
+    "target_critic_updates",
+    "actor_updates",
+    "evaluation_return_mean",
+    "evaluation_return_std",
+    "actor_loss",
+    "critic_loss",
+    "target_critic_loss",
+    "critic_td_component",
+    "critic_agreement_component",
+    "target_td_component",
+    "target_consistency_component",
+    "target_value_component",
+    "q_current_mean",
+    "q_current_abs_mean",
+    "q_target_current_mean",
+    "q_current_next_mean",
+    "q_target_next_mean",
+    "q_target_replay_next_mean",
+    "actor_gradient_norm",
+    "critic_gradient_norm",
+    "target_critic_gradient_norm",
+    "replay_size",
+    "status",
+)
+
+
+class MetricsWriter:
+    """Append and flush each row so interrupted runs retain valid CSV data."""
+
+    def __init__(self, path: Path, *, append: bool = False) -> None:
+        self.path = path
+        needs_header = not append or not path.exists() or path.stat().st_size == 0
+        self._file = path.open("a" if append else "w", newline="", encoding="utf-8")
+        self._writer = csv.DictWriter(self._file, fieldnames=METRIC_FIELDS)
+        if needs_header:
+            self._writer.writeheader()
+        self._file.flush()
+
+    def append(self, values: dict[str, Any]) -> None:
+        row = {field: values.get(field, "") for field in METRIC_FIELDS}
+        self._writer.writerow(row)
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+    def __enter__(self) -> MetricsWriter:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def all_finite(values: dict[str, Any]) -> bool:
+    for value in values.values():
+        if isinstance(value, float) and not math.isfinite(value):
+            return False
+    return True
+
+
+def read_metrics(path: str | Path) -> list[dict[str, str]]:
+    with Path(path).open(newline="", encoding="utf-8") as file:
+        return list(csv.DictReader(file))
+
+
+def append_metric_row(path: str | Path, values: dict[str, Any]) -> None:
+    """Append one row to an existing metrics file, primarily for failure status."""
+    path = Path(path)
+    needs_header = not path.exists() or path.stat().st_size == 0
+    with path.open("a", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=METRIC_FIELDS)
+        if needs_header:
+            writer.writeheader()
+        writer.writerow({field: values.get(field, "") for field in METRIC_FIELDS})
+        file.flush()
