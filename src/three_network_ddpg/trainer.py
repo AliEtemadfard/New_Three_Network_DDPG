@@ -18,7 +18,7 @@ import torch
 from .algorithm import ThreeNetworkAlgorithm
 from .config import ExperimentConfig
 from .environments import EnvironmentSpec, inspect_environment, make_environment
-from .evaluation import evaluate_policy, summarize_returns
+from .evaluation import PolicyPreview, evaluate_policy, preview_policy_episode, summarize_returns
 from .metrics import MetricsWriter, all_finite, append_metric_row
 from .networks import Actor, Critic
 from .persistence import (
@@ -193,6 +193,37 @@ class Trainer:
         _, algorithm, _ = self._require_build()
         return evaluate_policy(algorithm.actor, self.config, seeds=seeds)
 
+    def preview(
+        self,
+        *,
+        seed: int,
+        max_steps: int = 500,
+        frame_stride: int = 4,
+    ) -> PolicyPreview:
+        """Collect an in-memory deterministic render without changing training state."""
+        _, algorithm, _ = self._require_build()
+        return preview_policy_episode(
+            algorithm.actor,
+            self.config,
+            seed=seed,
+            max_steps=max_steps,
+            frame_stride=frame_stride,
+        )
+
+    def load_checkpoint(
+        self,
+        run_directory: str | Path | None = None,
+        checkpoint: str | Path | None = None,
+    ) -> dict[str, Any]:
+        """Load a trusted checkpoint for evaluation or preview, without starting training."""
+        resolved_run, checkpoint_path, payload = self._load_checkpoint(run_directory, checkpoint)
+        return {
+            "run_directory": resolved_run,
+            "checkpoint_path": checkpoint_path,
+            "environment_step": int(payload["environment_step"]),
+            "update_step": int(payload["update_step"]),
+        }
+
     def train(self, *, show_progress: bool = True) -> TrainingResult:
         """Start a new run with throttled notebook progress reporting."""
         self._require_build()
@@ -217,13 +248,8 @@ class Trainer:
         Replay contents and generic environment state are intentionally not checkpointed.
         The resumed session resets the environment and refills replay before updating again.
         """
-        _, algorithm, replay = self._require_build()
-        resolved_run, checkpoint_path = resolve_resume_paths(self.config, run_directory, checkpoint)
-        payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-        if not isinstance(payload, dict) or payload.get("checkpoint_version") != 1:
-            raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
-        self._validate_resume_config(payload["config"])
-        algorithm.load_state_dict(payload["algorithm"])
+        _, _, replay = self._require_build()
+        resolved_run, checkpoint_path, payload = self._load_checkpoint(run_directory, checkpoint)
         self._restore_rng_state(payload["rng_state"])
         self._action_rng.bit_generator.state = copy.deepcopy(payload["action_rng_state"])
         replay.load_rng_state(payload["replay_rng_state"])
@@ -253,6 +279,20 @@ class Trainer:
             append_metrics=True,
             show_progress=show_progress,
         )
+
+    def _load_checkpoint(
+        self,
+        run_directory: str | Path | None,
+        checkpoint: str | Path | None,
+    ) -> tuple[Path, Path, dict[str, Any]]:
+        _, algorithm, _ = self._require_build()
+        resolved_run, checkpoint_path = resolve_resume_paths(self.config, run_directory, checkpoint)
+        payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or payload.get("checkpoint_version") != 1:
+            raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
+        self._validate_resume_config(payload["config"])
+        algorithm.load_state_dict(payload["algorithm"])
+        return resolved_run, checkpoint_path, payload
 
     def _run(
         self,

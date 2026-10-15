@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import numpy as np
 import torch
 
 from .config import ExperimentConfig
 from .environments import make_environment
 from .networks import Actor
+
+
+@dataclass(frozen=True)
+class PolicyPreview:
+    """In-memory frames and outcome for one deterministic preview episode."""
+
+    frames: tuple[np.ndarray, ...]
+    episode_return: float
+    environment_steps: int
+    terminated: bool
+    truncated: bool
+    suggested_fps: int
 
 
 def evaluate_policy(
@@ -49,3 +63,64 @@ def evaluate_policy(
 def summarize_returns(returns: list[float]) -> tuple[float, float]:
     values = np.asarray(returns, dtype=np.float64)
     return float(values.mean()), float(values.std(ddof=0))
+
+
+def preview_policy_episode(
+    actor: Actor,
+    config: ExperimentConfig,
+    *,
+    seed: int,
+    max_steps: int,
+    frame_stride: int,
+) -> PolicyPreview:
+    """Render one deterministic episode to memory without saving a video."""
+    if max_steps <= 0:
+        raise ValueError("max_steps must be positive")
+    if frame_stride <= 0:
+        raise ValueError("frame_stride must be positive")
+
+    env = make_environment(config, evaluation=True, render_mode="rgb_array")
+    was_training = actor.training
+    actor.eval()
+    frames: list[np.ndarray] = []
+    episode_return = 0.0
+    terminated = False
+    truncated = False
+    environment_steps = 0
+    try:
+        observation, _ = env.reset(seed=seed)
+        initial_frame = env.render()
+        if initial_frame is None:
+            raise RuntimeError("The selected environment did not return an RGB render frame")
+        frames.append(np.asarray(initial_frame).copy())
+        with torch.inference_mode():
+            for environment_steps in range(1, max_steps + 1):
+                observation_tensor = torch.as_tensor(
+                    np.asarray(observation, dtype=np.float32).reshape(1, -1),
+                    device=actor.action_scale.device,
+                )
+                action = actor(observation_tensor).squeeze(0).cpu().numpy()
+                observation, reward, terminated, truncated, _ = env.step(action)
+                episode_return += float(reward)
+                finished = bool(terminated or truncated)
+                if environment_steps % frame_stride == 0 or finished:
+                    frame = env.render()
+                    if frame is None:
+                        raise RuntimeError(
+                            "The selected environment stopped returning RGB render frames"
+                        )
+                    frames.append(np.asarray(frame).copy())
+                if finished:
+                    break
+    finally:
+        env.close()
+        actor.train(was_training)
+
+    return PolicyPreview(
+        frames=tuple(frames),
+        episode_return=episode_return,
+        environment_steps=environment_steps,
+        terminated=bool(terminated),
+        truncated=bool(truncated),
+        suggested_fps=int(env.metadata.get("render_fps", 30)),
+    )

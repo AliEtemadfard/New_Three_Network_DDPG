@@ -18,10 +18,17 @@ class EnvironmentSpec:
     action_high: np.ndarray
 
 
-def make_environment(config: ExperimentConfig, *, evaluation: bool = False) -> gym.Env:
+def make_environment(
+    config: ExperimentConfig,
+    *,
+    evaluation: bool = False,
+    render_mode: str | None = None,
+) -> gym.Env:
     kwargs = {}
     if config.max_episode_steps is not None:
         kwargs["max_episode_steps"] = config.max_episode_steps
+    if render_mode is not None:
+        kwargs["render_mode"] = render_mode
     env = gym.make(config.environment_id, **kwargs)
     if not evaluation:
         env.action_space.seed(config.training_seed)

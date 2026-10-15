@@ -67,6 +67,19 @@ def resolve_resume_paths(
     return resolved_run, resolved_checkpoint
 
 
+def load_run_config(run_directory: str | Path, *, device: str | None = None) -> ExperimentConfig:
+    """Load the resolved configuration saved with one run."""
+    path = Path(run_directory).expanduser().resolve() / "config.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"Run configuration does not exist: {path}")
+    with path.open(encoding="utf-8") as file:
+        values = json.load(file)
+    values.pop("resolved_device", None)
+    if device is not None:
+        values["device"] = device
+    return ExperimentConfig.from_mapping(values)
+
+
 def atomic_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(

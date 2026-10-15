@@ -10,6 +10,7 @@ import numpy as np
 import torch
 
 from three_network_ddpg.config import ExperimentConfig
+from three_network_ddpg.persistence import load_run_config
 from three_network_ddpg.trainer import Trainer, clone_optimizer_state
 
 
@@ -66,6 +67,22 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     assert payload["environment_step"] == 8
     assert payload["replay_buffer_saved"] is False
+
+    preview_config = load_run_config(result.run_directory, device="cpu")
+    preview_trainer = Trainer(preview_config).build()
+    checkpoint_info = preview_trainer.load_checkpoint(result.run_directory)
+    assert checkpoint_info["checkpoint_path"] == checkpoint.resolve()
+    assert checkpoint_info["environment_step"] == 8
+    assert preview_trainer.algorithm is not None
+    assert trainer.algorithm is not None
+    assert all(
+        torch.equal(saved.detach().cpu(), loaded.detach().cpu())
+        for saved, loaded in zip(
+            trainer.algorithm.actor.parameters(),
+            preview_trainer.algorithm.actor.parameters(),
+            strict=True,
+        )
+    )
     assert {path.name for path in result.figure_paths} == {
         "objective_components.png",
         "network_objectives.png",
