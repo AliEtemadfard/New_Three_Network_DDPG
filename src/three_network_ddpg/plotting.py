@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from statistics import fmean, pstdev
 
 import matplotlib
 
@@ -33,6 +37,48 @@ def _finish(figure: plt.Figure, path: Path) -> Path:
     figure.savefig(path, dpi=180, bbox_inches="tight")
     plt.close(figure)
     return path
+
+
+def _paired_series(
+    rows: list[dict[str, str]], first_field: str, second_field: str
+) -> tuple[list[float], list[float], list[float]]:
+    steps: list[float] = []
+    first_values: list[float] = []
+    second_values: list[float] = []
+    for row in rows:
+        first_raw = row.get(first_field, "")
+        second_raw = row.get(second_field, "")
+        if first_raw == "" or second_raw == "":
+            continue
+        first = float(first_raw)
+        second = float(second_raw)
+        if math.isfinite(first) and math.isfinite(second):
+            steps.append(float(row["environment_step"]))
+            first_values.append(first)
+            second_values.append(second)
+    return steps, first_values, second_values
+
+
+def _metrics_path(run: str | Path) -> Path:
+    path = Path(run).expanduser()
+    return path / "metrics.csv" if path.is_dir() else path
+
+
+def _environment_id(run: str | Path) -> str | None:
+    path = Path(run).expanduser()
+    config_path = path / "config.json" if path.is_dir() else path.parent / "config.json"
+    if not config_path.is_file():
+        return None
+    with config_path.open(encoding="utf-8") as file:
+        value = json.load(file).get("environment_id")
+    return str(value) if value is not None else None
+
+
+def _comparison_axis_labels(metric: str) -> tuple[str, str]:
+    if metric == "evaluation_return_mean":
+        return "Undiscounted episode return", "Deterministic evaluation return comparison"
+    title = metric.replace("_", " ").title()
+    return title, f"{title} comparison"
 
 
 def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> list[Path]:
@@ -100,4 +146,149 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     axis.legend()
     axis.ticklabel_format(axis="y", style="plain", useOffset=False)
     created.append(_finish(figure, figures_directory / "evaluation_return.png"))
+
+    steps, current_values, target_values = _paired_series(
+        rows, "q_current_mean", "q_target_current_mean"
+    )
+    if steps:
+        figure, (value_axis, gap_axis) = plt.subplots(
+            2,
+            1,
+            figsize=(9, 7),
+            sharex=True,
+            gridspec_kw={"height_ratios": (2, 1)},
+        )
+        value_axis.plot(steps, current_values, label="Critic Q(s, a)")
+        value_axis.plot(steps, target_values, label="Target critic Q(s, a)")
+        value_axis.set_ylabel("Minibatch mean Q")
+        value_axis.set_title("Critic and target-critic outputs on the same replay samples")
+        value_axis.grid(alpha=0.25)
+        value_axis.legend()
+        value_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+
+        gaps = [
+            abs(current - target)
+            for current, target in zip(current_values, target_values, strict=True)
+        ]
+        gap_axis.plot(steps, gaps, color="tab:red", label="Absolute mean-Q gap")
+        gap_axis.set_xlabel("Environment step")
+        gap_axis.set_ylabel("Absolute gap")
+        gap_axis.grid(alpha=0.25)
+        gap_axis.legend()
+        gap_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        created.append(_finish(figure, figures_directory / "q_output_comparison.png"))
+    return created
+
+
+def generate_comparison_figures(
+    run_groups: Mapping[str, Sequence[str | Path]],
+    output_directory: str | Path,
+    *,
+    metrics: Sequence[str] = ("evaluation_return_mean",),
+    show_individual_runs: bool = True,
+) -> list[Path]:
+    """Compare scalar metrics across algorithms, aggregating repeated runs by label.
+
+    Each mapping key is an algorithm label. Its value is one or more run directories
+    (or direct metrics.csv paths), normally representing different training seeds.
+    Aggregation uses exact environment-step matches and shows mean plus/minus one
+    population standard deviation when multiple runs contribute at a step.
+    """
+    if not run_groups:
+        raise ValueError("run_groups must contain at least one algorithm")
+    if not metrics:
+        raise ValueError("metrics must contain at least one metric name")
+
+    normalized: dict[str, list[tuple[Path, list[dict[str, str]]]]] = {}
+    environments: set[str] = set()
+    for label, runs in run_groups.items():
+        if not label.strip():
+            raise ValueError("comparison labels must be non-empty")
+        if isinstance(runs, str | Path):
+            raise TypeError(f"Runs for {label!r} must be a sequence, for example [run_path]")
+        resolved_runs: list[tuple[Path, list[dict[str, str]]]] = []
+        for run in runs:
+            metrics_path = _metrics_path(run)
+            if not metrics_path.is_file():
+                raise FileNotFoundError(f"Metrics file does not exist: {metrics_path}")
+            rows = read_metrics(metrics_path)
+            if not rows:
+                raise ValueError(f"Metrics file contains no rows: {metrics_path}")
+            resolved_runs.append((metrics_path, rows))
+            environment = _environment_id(run)
+            if environment is not None:
+                environments.add(environment)
+        if not resolved_runs:
+            raise ValueError(f"Algorithm {label!r} has no run directories")
+        normalized[label] = resolved_runs
+
+    if len(environments) > 1:
+        names = ", ".join(sorted(environments))
+        raise ValueError(f"Cannot compare runs from different environments: {names}")
+
+    output_directory = Path(output_directory)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    created: list[Path] = []
+    for metric in metrics:
+        figure, axis = plt.subplots(figsize=(10, 6))
+        plotted = False
+        for group_index, (label, runs) in enumerate(normalized.items()):
+            by_step: defaultdict[float, list[float]] = defaultdict(list)
+            run_series: list[tuple[list[float], list[float]]] = []
+            for _, rows in runs:
+                steps, values = _series(rows, metric)
+                if not values:
+                    continue
+                plotted = True
+                run_series.append((steps, values))
+                for step, value in zip(steps, values, strict=True):
+                    by_step[step].append(value)
+
+            if not run_series:
+                plt.close(figure)
+                raise ValueError(f"Metric {metric!r} is absent from every {label!r} run")
+            color = f"C{group_index % 10}"
+            if show_individual_runs and len(run_series) > 1:
+                for steps, values in run_series:
+                    axis.plot(steps, values, color=color, alpha=0.18, linewidth=1)
+
+            aggregate_steps = sorted(by_step)
+            means = [fmean(by_step[step]) for step in aggregate_steps]
+            run_count = len(run_series)
+            suffix = f" mean ({run_count} runs)" if run_count > 1 else ""
+            axis.plot(
+                aggregate_steps,
+                means,
+                color=color,
+                linewidth=2,
+                marker="o" if metric == "evaluation_return_mean" else None,
+                label=f"{label}{suffix}",
+            )
+            if run_count > 1:
+                deviations = [
+                    pstdev(by_step[step]) if len(by_step[step]) > 1 else math.nan
+                    for step in aggregate_steps
+                ]
+                lower = [mean - std for mean, std in zip(means, deviations, strict=True)]
+                upper = [mean + std for mean, std in zip(means, deviations, strict=True)]
+                axis.fill_between(
+                    aggregate_steps,
+                    lower,
+                    upper,
+                    color=color,
+                    alpha=0.2,
+                )
+
+        if not plotted:
+            plt.close(figure)
+            raise ValueError(f"Metric {metric!r} is absent from every selected run")
+        ylabel, title = _comparison_axis_labels(metric)
+        axis.set_xlabel("Environment step")
+        axis.set_ylabel(ylabel)
+        axis.set_title(f"{title} (raw values; no smoothing)")
+        axis.grid(alpha=0.25)
+        axis.legend()
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        filename = f"comparison_{metric}.png"
+        created.append(_finish(figure, output_directory / filename))
     return created

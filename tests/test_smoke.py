@@ -87,6 +87,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         "objective_components.png",
         "network_objectives.png",
         "evaluation_return.png",
+        "q_output_comparison.png",
     }
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
@@ -162,7 +163,7 @@ def test_main_notebook_executes_through_evaluation_with_tiny_config(tmp_path) ->
     config_source = "".join(notebook["cells"][2]["source"])
     replacements = {
         '"experiment_name": "hopper_first"': '"experiment_name": "notebook-smoke"',
-        '"environment_id": "Hopper-v5"': '"environment_id": "Pendulum-v1"',
+        '"environment_id": "Pendulum-v1"': '"environment_id": "Pendulum-v1"',
         '"evaluation_seeds": [101, 202, 303, 404, 505, 606, 707, 808, 909, 1010]': (
             '"evaluation_seeds": [101]'
         ),
@@ -180,7 +181,7 @@ def test_main_notebook_executes_through_evaluation_with_tiny_config(tmp_path) ->
         '"output_root": str(PROJECT_ROOT / "outputs")': (
             f'"output_root": {str(tmp_path / "notebook-outputs")!r}'
         ),
-        "RUN_TRAINING = True": "RUN_TRAINING = True",
+        "RUN_TRAINING = False": "RUN_TRAINING = True",
     }
     for old, new in replacements.items():
         assert old in config_source
