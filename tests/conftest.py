@@ -32,7 +32,6 @@ def batch() -> ReplayBatch:
     )
     actions = torch.tensor([[0.1], [-0.3], [0.8], [-0.5]], dtype=torch.float32)
     next_observations = observations + 0.15
-    next_actions = actions * -0.4
     rewards = torch.tensor([[1.0], [-0.5], [0.2], [1.5]], dtype=torch.float32)
     terminated = torch.tensor([[0.0], [1.0], [0.0], [0.0]])
     truncated = torch.tensor([[0.0], [0.0], [1.0], [0.0]])
@@ -41,7 +40,6 @@ def batch() -> ReplayBatch:
         actions,
         rewards,
         next_observations,
-        next_actions,
         terminated,
         truncated,
         1.0 - terminated,

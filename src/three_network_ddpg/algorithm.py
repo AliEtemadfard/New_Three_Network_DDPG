@@ -19,7 +19,6 @@ class ObjectiveValues:
     critic_total: torch.Tensor
     target_td: torch.Tensor
     target_consistency: torch.Tensor
-    target_value: torch.Tensor
     target_total: torch.Tensor
 
 
@@ -29,7 +28,6 @@ def objective_values(
     q_target_current: torch.Tensor,
     q_current_next: torch.Tensor,
     q_target_next: torch.Tensor,
-    q_target_replay_next: torch.Tensor,
     config: ExperimentConfig,
 ) -> ObjectiveValues:
     """Calculate all mean-reduced components with the notebook's signs."""
@@ -39,28 +37,26 @@ def objective_values(
     q_target_current = q_target_current.flatten()
     q_current_next = q_current_next.flatten()
     q_target_next = q_target_next.flatten()
-    q_target_replay_next = q_target_replay_next.flatten()
 
-    critic_bootstrap = reward + mask * config.gamma * q_target_replay_next.detach()
+    critic_bootstrap = reward + mask * config.gamma * q_target_next.detach()
     critic_td = 0.5 * torch.mean((critic_bootstrap - q_current) ** 2)
+
     critic_agreement = (config.critic_agreement_coefficient / 2.0) * torch.mean(
         (q_target_current.detach() - q_current) ** 2
     )
 
-    target_residual = reward + mask * config.gamma * q_target_replay_next - q_current.detach()
+    target_residual = reward + mask * config.gamma * q_target_next - q_current.detach()
     target_td = 0.5 * torch.mean(target_residual**2)
     target_consistency = (config.target_consistency_coefficient / 2.0) * torch.mean(
         (q_target_next - q_current_next.detach()) ** 2
     )
-    target_value = config.target_value_coefficient * torch.mean(q_target_next)
     return ObjectiveValues(
         critic_td=critic_td,
         critic_agreement=critic_agreement,
         critic_total=critic_td + critic_agreement,
         target_td=target_td,
         target_consistency=target_consistency,
-        target_value=target_value,
-        target_total=target_td + target_consistency + target_value,
+        target_total=target_td + target_consistency,
     )
 
 
@@ -120,16 +116,12 @@ class ThreeNetworkAlgorithm:
         next_actor_actions = self.actor(batch.next_observations).detach()
         q_current_next = self.critic(batch.next_observations, next_actor_actions).flatten()
         q_target_next = self.target_critic(batch.next_observations, next_actor_actions).flatten()
-        q_target_replay_next = self.target_critic(
-            batch.next_observations, batch.next_actions
-        ).flatten()
         objectives = objective_values(
             batch,
             q_current,
             q_target_current,
             q_current_next,
             q_target_next,
-            q_target_replay_next,
             self.config,
         )
 
@@ -156,7 +148,6 @@ class ThreeNetworkAlgorithm:
             metrics.update(
                 target_td_component=float(objectives.target_td.detach()),
                 target_consistency_component=float(objectives.target_consistency.detach()),
-                target_value_component=float(objectives.target_value.detach()),
                 target_critic_loss=float(objectives.target_total.detach()),
             )
 
@@ -165,7 +156,10 @@ class ThreeNetworkAlgorithm:
         if update_actor:
             _set_requires_grad(self.critic, False)
             try:
-                actor_loss = -self.critic(batch.observations, self.actor(batch.observations)).mean()
+                actor_loss = -self.critic(
+                    batch.next_observations,
+                    self.actor(batch.next_observations),
+                ).mean()
                 self.actor_optimizer.zero_grad(set_to_none=True)
                 actor_loss.backward()
                 self._clip(self.actor)
@@ -181,7 +175,6 @@ class ThreeNetworkAlgorithm:
             q_target_current_mean=float(q_target_current.detach().mean()),
             q_current_next_mean=float(q_current_next.detach().mean()),
             q_target_next_mean=float(q_target_next.detach().mean()),
-            q_target_replay_next_mean=float(q_target_replay_next.detach().mean()),
         )
         return metrics
 

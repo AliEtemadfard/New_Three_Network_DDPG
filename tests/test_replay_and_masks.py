@@ -13,17 +13,15 @@ def _one_transition_buffer(*, terminated: bool, truncated: bool) -> ReplayBuffer
         np.array([0.25]),
         3.0,
         np.array([4.0, 5.0]),
-        np.array([-0.75]),
         terminated,
         truncated,
     )
     return replay
 
 
-def test_replay_preserves_next_observation_action_pair() -> None:
+def test_replay_preserves_next_observation() -> None:
     batch = _one_transition_buffer(terminated=False, truncated=False).sample(1)
     torch.testing.assert_close(batch.next_observations, torch.tensor([[4.0, 5.0]]))
-    torch.testing.assert_close(batch.next_actions, torch.tensor([[-0.75]]))
 
 
 def test_termination_blocks_bootstrap() -> None:

@@ -1,4 +1,4 @@
-"""Compact replay storage for (s, a, r, s', a') transitions."""
+"""Compact replay storage for (s, a, r, s') transitions."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ class ReplayBatch:
     actions: torch.Tensor
     rewards: torch.Tensor
     next_observations: torch.Tensor
-    next_actions: torch.Tensor
     terminated: torch.Tensor
     truncated: torch.Tensor
     bootstrap_mask: torch.Tensor
@@ -44,7 +43,6 @@ class ReplayBuffer:
         self.actions = np.empty((capacity, action_dim), dtype=np.float32)
         self.rewards = np.empty((capacity, 1), dtype=np.float32)
         self.next_observations = np.empty((capacity, observation_dim), dtype=np.float32)
-        self.next_actions = np.empty((capacity, action_dim), dtype=np.float32)
         self.terminated = np.empty((capacity, 1), dtype=np.float32)
         self.truncated = np.empty((capacity, 1), dtype=np.float32)
 
@@ -64,7 +62,6 @@ class ReplayBuffer:
         action: np.ndarray,
         reward: float,
         next_observation: np.ndarray,
-        next_action: np.ndarray,
         terminated: bool,
         truncated: bool,
     ) -> None:
@@ -73,7 +70,6 @@ class ReplayBuffer:
         self.actions[index] = np.asarray(action, dtype=np.float32).reshape(-1)
         self.rewards[index, 0] = reward
         self.next_observations[index] = np.asarray(next_observation, dtype=np.float32).reshape(-1)
-        self.next_actions[index] = np.asarray(next_action, dtype=np.float32).reshape(-1)
         self.terminated[index, 0] = terminated
         self.truncated[index, 0] = truncated
         self._position = (index + 1) % self.capacity
@@ -98,7 +94,6 @@ class ReplayBuffer:
             actions=tensor(self.actions),
             rewards=tensor(self.rewards),
             next_observations=tensor(self.next_observations),
-            next_actions=tensor(self.next_actions),
             terminated=terminated,
             truncated=truncated,
             bootstrap_mask=bootstrap_mask,

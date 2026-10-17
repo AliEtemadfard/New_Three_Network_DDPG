@@ -32,7 +32,6 @@ class ExperimentConfig:
 
     critic_agreement_coefficient: float = 0.01  # notebook alpha
     target_consistency_coefficient: float = 0.1  # notebook lambda_
-    target_value_coefficient: float = 0.0  # notebook beta
 
     hidden_layers: tuple[int, ...] = (256, 256)
     activation: str = "relu"
@@ -52,7 +51,7 @@ class ExperimentConfig:
         }
     )
     bootstrap_on_truncation: bool = True
-    evaluation_frequency: int = 5_000
+    evaluation_frequency: int = 2_500
     evaluation_episodes: int = 10
     metrics_frequency: int = 100
     progress_frequency: int = 1_000
@@ -68,6 +67,11 @@ class ExperimentConfig:
     def from_mapping(cls, values: dict[str, Any]) -> ExperimentConfig:
         """Build a validated config from the notebook's editable dictionary."""
         normalized = dict(values)
+        removed_value_coefficient = normalized.pop("target_value_coefficient", None)
+        if removed_value_coefficient not in (None, 0, 0.0):
+            raise ValueError(
+                "target_value_coefficient was removed from the algorithm and must not be set"
+            )
         for key in ("evaluation_seeds", "hidden_layers", "adam_betas"):
             if key in normalized:
                 normalized[key] = tuple(normalized[key])

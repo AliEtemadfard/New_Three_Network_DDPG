@@ -41,13 +41,34 @@ def test_reference_update_order_and_actor_recomputation(
     target_step = events.index("target_step")
     actor_step = events.index("actor_step")
     assert critic_step < target_step < actor_step
-    assert events[:6] == [
+    assert events[:5] == [
         "critic_forward",
         "target_forward",
         "actor_forward",
         "critic_forward",
         "target_forward",
-        "target_forward",
     ]
     # The only post-optimizer forwards are the recomputed actor and online-critic path.
     assert events[target_step + 1 : actor_step] == ["actor_forward", "critic_forward"]
+
+
+def test_actor_objective_uses_next_observations(
+    algorithm: ThreeNetworkAlgorithm, batch: ReplayBatch
+) -> None:
+    actor_inputs = []
+    handle = algorithm.actor.register_forward_pre_hook(
+        lambda _module, inputs: actor_inputs.append(inputs[0].detach().clone())
+    )
+    try:
+        algorithm.update(
+            batch,
+            update_critic=False,
+            update_target_critic=False,
+            update_actor=True,
+        )
+    finally:
+        handle.remove()
+
+    assert len(actor_inputs) == 2
+    for actor_input in actor_inputs:
+        assert actor_input.equal(batch.next_observations)

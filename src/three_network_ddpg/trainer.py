@@ -331,14 +331,13 @@ class Trainer:
                     next_observation, reward, terminated, truncated, _ = env.step(action)
                     next_observation = np.asarray(next_observation, dtype=np.float32).reshape(-1)
 
-                    # a' is produced for the exact s' stored in replay, before any optimizer step.
+                    # Select the next behavior action before optimizer updates, as before.
                     replay_next_action = self._select_action(next_observation, environment_step)
                     replay.add(
                         observation,
                         action,
                         float(reward),
                         next_observation,
-                        replay_next_action,
                         bool(terminated),
                         bool(truncated),
                     )

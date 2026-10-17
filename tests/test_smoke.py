@@ -161,38 +161,52 @@ def test_main_notebook_executes_through_evaluation_with_tiny_config(tmp_path) ->
     notebook_path = Path("notebooks/main_experiment.ipynb")
     notebook = json.loads(notebook_path.read_text(encoding="utf-8"))
     config_source = "".join(notebook["cells"][2]["source"])
-    replacements = {
-        '"experiment_name": "hopper_first"': '"experiment_name": "notebook-smoke"',
-        '"environment_id": "Pendulum-v1"': '"environment_id": "Pendulum-v1"',
-        '"evaluation_seeds": [101, 202, 303, 404, 505, 606, 707, 808, 909, 1010]': (
-            '"evaluation_seeds": [101]'
-        ),
-        '"total_environment_steps": 100000': '"total_environment_steps": 8',
-        '"warmup_steps": 25_000': '"warmup_steps": 2',
-        '"batch_size": 256': '"batch_size": 4',
-        '"replay_capacity": 1_000_000': '"replay_capacity": 32',
-        '"hidden_layers": [256, 256]': '"hidden_layers": [8]',
-        '"evaluation_frequency": 5_000': '"evaluation_frequency": 4',
-        '"evaluation_episodes": 10': '"evaluation_episodes": 1',
-        '"metrics_frequency": 100': '"metrics_frequency": 2',
-        '"progress_frequency": 1_000': '"progress_frequency": 2',
-        '"checkpoint_frequency": 5_000': '"checkpoint_frequency": 2',
-        '"max_episode_steps": None': '"max_episode_steps": 3',
-        '"output_root": str(PROJECT_ROOT / "outputs")': (
-            f'"output_root": {str(tmp_path / "notebook-outputs")!r}'
-        ),
-        "RUN_TRAINING = False": "RUN_TRAINING = True",
-    }
-    for old, new in replacements.items():
-        assert old in config_source
-        config_source = config_source.replace(old, new)
-
     namespace: dict[str, object] = {}
-    for index in (2, 4, 6, 8, 12):
-        source = config_source if index == 2 else "".join(notebook["cells"][index]["source"])
+    exec(compile(config_source, "main_experiment.ipynb:cell-2", "exec"), namespace)
+    experiment = namespace["EXPERIMENT"]
+    assert isinstance(experiment, dict)
+    experiment.update(
+        {
+            "experiment_name": "notebook-smoke",
+            "environment_id": "Pendulum-v1",
+            "evaluation_seeds": [101],
+            "total_environment_steps": 8,
+            "warmup_steps": 2,
+            "batch_size": 4,
+            "replay_capacity": 32,
+            "hidden_layers": [8],
+            "evaluation_frequency": 4,
+            "evaluation_episodes": 1,
+            "metrics_frequency": 2,
+            "progress_frequency": 2,
+            "checkpoint_frequency": 2,
+            "max_episode_steps": 3,
+            "output_root": str(tmp_path / "notebook-outputs"),
+        }
+    )
+    namespace["RUN_TRAINING"] = True
+
+    for index in (4, 6, 8, 12):
+        source = "".join(notebook["cells"][index]["source"])
         exec(compile(source, f"main_experiment.ipynb:cell-{index}", "exec"), namespace)
 
     result = namespace["result"]
     assert result.summary["status"] == "complete"  # type: ignore[union-attr]
     package = namespace["three_network_ddpg"]
     assert str(Path(package.__file__).resolve()).startswith(str(Path.cwd().resolve()))  # type: ignore[union-attr]
+
+
+def test_notebook_relative_paths_resolve_from_project_root(monkeypatch) -> None:
+    project_root = Path.cwd().resolve()
+    notebook = json.loads(
+        (project_root / "notebooks" / "main_experiment.ipynb").read_text(encoding="utf-8")
+    )
+    config_source = "".join(notebook["cells"][2]["source"])
+    monkeypatch.chdir(project_root / "notebooks")
+
+    namespace: dict[str, object] = {}
+    exec(compile(config_source, "main_experiment.ipynb:cell-2", "exec"), namespace)
+
+    resolver = namespace["resolve_project_path"]
+    assert callable(resolver)
+    assert resolver(r"outputs\example-run") == project_root / "outputs" / "example-run"

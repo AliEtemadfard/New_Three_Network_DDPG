@@ -95,10 +95,9 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         ("critic_agreement_component", "Critic: agreement component"),
         ("target_td_component", "Target critic: TD component"),
         ("target_consistency_component", "Target critic: consistency component"),
-        ("target_value_component", "Target critic: value component"),
     )
-    figure, axes = plt.subplots(3, 2, figsize=(12, 11), sharex=True)
-    for axis, (field, title) in zip(axes.flat, component_fields, strict=False):
+    figure, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+    for axis, (field, title) in zip(axes.flat, component_fields, strict=True):
         steps, values = _series(rows, field)
         axis.plot(steps, values, label=field.replace("_", " "))
         axis.set_ylabel("Raw mean-reduced value")
@@ -106,10 +105,8 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         axis.grid(alpha=0.25)
         axis.legend()
         axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3), useOffset=False)
-    axes.flat[-1].remove()
     for axis in axes[-1]:
-        if axis in figure.axes:
-            axis.set_xlabel("Environment step")
+        axis.set_xlabel("Environment step")
     figure.suptitle("Objective components (independent raw scales)")
     created.append(_finish(figure, figures_directory / "objective_components.png"))
 
