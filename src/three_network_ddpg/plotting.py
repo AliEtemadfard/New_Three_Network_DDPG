@@ -90,13 +90,24 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     figures_directory.mkdir(parents=True, exist_ok=True)
     created: list[Path] = []
 
-    component_fields = (
+    component_candidates = (
         ("critic_td_component", "Critic: TD component"),
         ("critic_agreement_component", "Critic: agreement component"),
         ("target_td_component", "Target critic: TD component"),
         ("target_consistency_component", "Target critic: consistency component"),
     )
-    figure, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+    component_fields = [
+        (field, title) for field, title in component_candidates if _series(rows, field)[1]
+    ]
+    if not component_fields:
+        raise ValueError("No objective-component metrics are present")
+    figure, axes = plt.subplots(
+        len(component_fields),
+        1,
+        figsize=(9, max(4, 3 * len(component_fields))),
+        sharex=True,
+        squeeze=False,
+    )
     for axis, (field, title) in zip(axes.flat, component_fields, strict=True):
         steps, values = _series(rows, field)
         axis.plot(steps, values, label=field.replace("_", " "))
@@ -105,18 +116,28 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         axis.grid(alpha=0.25)
         axis.legend()
         axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3), useOffset=False)
-    for axis in axes[-1]:
-        axis.set_xlabel("Environment step")
+    axes.flat[-1].set_xlabel("Environment step")
     figure.suptitle("Objective components (independent raw scales)")
     created.append(_finish(figure, figures_directory / "objective_components.png"))
 
-    objective_fields = (
+    objective_candidates = (
         ("actor_loss", "Actor objective"),
         ("critic_loss", "Critic loss"),
         ("target_critic_loss", "Target critic loss"),
     )
-    figure, axes = plt.subplots(3, 1, figsize=(9, 9), sharex=True)
-    for axis, (field, title) in zip(axes, objective_fields, strict=True):
+    objective_fields = [
+        (field, title) for field, title in objective_candidates if _series(rows, field)[1]
+    ]
+    if not objective_fields:
+        raise ValueError("No network-objective metrics are present")
+    figure, axes = plt.subplots(
+        len(objective_fields),
+        1,
+        figsize=(9, max(4, 3 * len(objective_fields))),
+        sharex=True,
+        squeeze=False,
+    )
+    for axis, (field, title) in zip(axes.flat, objective_fields, strict=True):
         steps, values = _series(rows, field)
         axis.plot(steps, values, label=field.replace("_", " "))
         axis.set_ylabel("Mean-reduced value")
@@ -124,7 +145,7 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         axis.grid(alpha=0.25)
         axis.legend()
         axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-    axes[-1].set_xlabel("Environment step")
+    axes.flat[-1].set_xlabel("Environment step")
     figure.suptitle("Network objectives (independent raw scales)")
     created.append(_finish(figure, figures_directory / "network_objectives.png"))
 

@@ -142,6 +142,20 @@ class Trainer:
             spec = inspect_environment(env)
         finally:
             env.close()
+        self.environment_spec = spec
+        self.algorithm = self._build_algorithm(spec)
+        self.replay_buffer = ReplayBuffer(
+            self.config.replay_capacity,
+            spec.observation_dim,
+            spec.action_dim,
+            self.device,
+            seed=self.config.training_seed,
+            bootstrap_on_truncation=self.config.bootstrap_on_truncation,
+        )
+        return self
+
+    def _build_algorithm(self, spec: EnvironmentSpec) -> ThreeNetworkAlgorithm:
+        """Construct the optimized algorithm; subclasses may supply another algorithm."""
         actor = Actor(
             spec.observation_dim,
             spec.action_low,
@@ -155,18 +169,7 @@ class Trainer:
             self.device
         )
         target_critic.load_state_dict(critic.state_dict())
-
-        self.environment_spec = spec
-        self.algorithm = ThreeNetworkAlgorithm(actor, critic, target_critic, self.config)
-        self.replay_buffer = ReplayBuffer(
-            self.config.replay_capacity,
-            spec.observation_dim,
-            spec.action_dim,
-            self.device,
-            seed=self.config.training_seed,
-            bootstrap_on_truncation=self.config.bootstrap_on_truncation,
-        )
-        return self
+        return ThreeNetworkAlgorithm(actor, critic, target_critic, self.config)
 
     def _require_build(self) -> tuple[EnvironmentSpec, ThreeNetworkAlgorithm, ReplayBuffer]:
         if self.environment_spec is None or self.algorithm is None or self.replay_buffer is None:
@@ -175,7 +178,7 @@ class Trainer:
 
     def _select_action(self, observation: np.ndarray, collection_index: int) -> np.ndarray:
         spec, algorithm, _ = self._require_build()
-        if collection_index < self.config.warmup_steps:
+        if collection_index < self._random_action_steps():
             return self._action_rng.uniform(spec.action_low, spec.action_high).astype(np.float32)
         with torch.inference_mode():
             tensor = torch.as_tensor(
@@ -187,6 +190,34 @@ class Trainer:
         )
         action = action + self._action_rng.normal(0.0, noise_scale, size=spec.action_dim)
         return np.clip(action, spec.action_low, spec.action_high).astype(np.float32)
+
+    def _random_action_steps(self) -> int:
+        return self.config.warmup_steps
+
+    def _select_next_action_before_update(self) -> bool:
+        """Preserve the optimized notebook's confirmed behavior-action timing."""
+        return True
+
+    def _update_plan(
+        self,
+        collection_index: int,
+        environment_step: int,
+        replay_size: int,
+    ) -> tuple[tuple[bool, bool, bool], ...]:
+        """Return (critic, target, actor) phases due after this environment step."""
+        can_update = (
+            environment_step > self.config.warmup_steps and replay_size >= self.config.batch_size
+        )
+        due_critic = can_update and (collection_index % self.config.critic_update_frequency == 0)
+        due_target = can_update and (
+            collection_index % self.config.target_critic_update_frequency == 0
+        )
+        due_actor = can_update and (collection_index % self.config.actor_update_frequency == 0)
+        return (
+            ((due_critic, due_target, due_actor),)
+            if any((due_critic, due_target, due_actor))
+            else ()
+        )
 
     def evaluate(self, seeds: tuple[int, ...] | None = None) -> list[float]:
         """Evaluate without exploration or changes to training-owned state."""
@@ -331,8 +362,12 @@ class Trainer:
                     next_observation, reward, terminated, truncated, _ = env.step(action)
                     next_observation = np.asarray(next_observation, dtype=np.float32).reshape(-1)
 
-                    # Select the next behavior action before optimizer updates, as before.
-                    replay_next_action = self._select_action(next_observation, environment_step)
+                    # The optimized notebook precomputes this action; baselines may override.
+                    replay_next_action = (
+                        self._select_action(next_observation, environment_step)
+                        if self._select_next_action_before_update()
+                        else None
+                    )
                     replay.add(
                         observation,
                         action,
@@ -343,20 +378,12 @@ class Trainer:
                     )
 
                     collection_index = environment_step - 1
-                    can_update = (
-                        environment_step > self.config.warmup_steps
-                        and len(replay) >= self.config.batch_size
+                    update_plan = self._update_plan(
+                        collection_index,
+                        environment_step,
+                        len(replay),
                     )
-                    due_critic = can_update and (
-                        collection_index % self.config.critic_update_frequency == 0
-                    )
-                    due_target = can_update and (
-                        collection_index % self.config.target_critic_update_frequency == 0
-                    )
-                    due_actor = can_update and (
-                        collection_index % self.config.actor_update_frequency == 0
-                    )
-                    if due_critic or due_target or due_actor:
+                    for due_critic, due_target, due_actor in update_plan:
                         state.update_step += 1
                         update_metrics = algorithm.update(
                             replay.sample(self.config.batch_size),
@@ -407,7 +434,11 @@ class Trainer:
                         action = self._select_action(observation, environment_step)
                     else:
                         observation = next_observation
-                        action = replay_next_action
+                        action = (
+                            replay_next_action
+                            if replay_next_action is not None
+                            else self._select_action(next_observation, environment_step)
+                        )
 
                     if (
                         self.config.save_checkpoint

@@ -1,4 +1,4 @@
-"""Actor and scalar action-value networks from the reference notebook."""
+"""Shared bounded actor and scalar action-value network building blocks."""
 
 from __future__ import annotations
 

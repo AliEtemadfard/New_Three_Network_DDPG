@@ -32,6 +32,9 @@ def _make_run(
                     "evaluation_return_std": 1.0,
                     "q_current_mean": critic_q,
                     "q_target_current_mean": target_q,
+                    "actor_loss": -0.5,
+                    "critic_loss": 0.25,
+                    "critic_td_component": 0.25,
                     "status": "running",
                 }
             )
