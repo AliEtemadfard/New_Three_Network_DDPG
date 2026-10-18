@@ -88,6 +88,8 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         "network_objectives.png",
         "evaluation_return.png",
         "q_output_comparison.png",
+        "q_prime_plus_q.png",
+        "q_prime_next_plus_q_next.png",
     }
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))

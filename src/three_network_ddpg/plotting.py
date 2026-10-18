@@ -59,6 +59,15 @@ def _paired_series(
     return steps, first_values, second_values
 
 
+def _summed_series(
+    rows: list[dict[str, str]], first_field: str, second_field: str
+) -> tuple[list[float], list[float]]:
+    """Return the exact per-row sum of two scalar minibatch means."""
+    steps, first_values, second_values = _paired_series(rows, first_field, second_field)
+    sums = [first + second for first, second in zip(first_values, second_values, strict=True)]
+    return steps, sums
+
+
 def _metrics_path(run: str | Path) -> Path:
     path = Path(run).expanduser()
     return path / "metrics.csv" if path.is_dir() else path
@@ -195,6 +204,35 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         gap_axis.legend()
         gap_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
         created.append(_finish(figure, figures_directory / "q_output_comparison.png"))
+
+    steps, current_q_sums = _summed_series(rows, "q_current_mean", "q_target_current_mean")
+    if steps:
+        figure, axis = plt.subplots(figsize=(9, 5))
+        axis.plot(steps, current_q_sums, color="tab:purple", label="Q'(s, a) + Q(s, a)")
+        axis.set_xlabel("Environment step")
+        axis.set_ylabel("Minibatch mean sum")
+        axis.set_title("Current-state Q' + Q")
+        axis.grid(alpha=0.25)
+        axis.legend()
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        created.append(_finish(figure, figures_directory / "q_prime_plus_q.png"))
+
+    steps, next_q_sums = _summed_series(rows, "q_current_next_mean", "q_target_next_mean")
+    if steps:
+        figure, axis = plt.subplots(figsize=(9, 5))
+        axis.plot(
+            steps,
+            next_q_sums,
+            color="tab:brown",
+            label="Q'(s', mu(s')) + Q(s', mu(s'))",
+        )
+        axis.set_xlabel("Environment step")
+        axis.set_ylabel("Minibatch mean sum")
+        axis.set_title("Next-state Q' next + Q next")
+        axis.grid(alpha=0.25)
+        axis.legend()
+        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        created.append(_finish(figure, figures_directory / "q_prime_next_plus_q_next.png"))
     return created
 
 

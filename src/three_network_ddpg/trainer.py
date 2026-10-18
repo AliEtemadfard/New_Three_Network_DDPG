@@ -53,6 +53,15 @@ class _RunState:
     resumed_from: str | None = None
 
 
+def _intermediate_figure_steps(total_environment_steps: int) -> frozenset[int]:
+    """Return the 10%-through-90% refresh steps, rounded upward."""
+    return frozenset(
+        step
+        for part in range(1, 10)
+        if (step := (total_environment_steps * part + 9) // 10) < total_environment_steps
+    )
+
+
 class _ProgressReporter:
     """A throttled, single-line progress report suitable for notebooks."""
 
@@ -349,6 +358,7 @@ class Trainer:
             show_progress,
         )
         reporter.report(state.environment_step, state.latest, force=True)
+        figure_refresh_steps = _intermediate_figure_steps(self.config.total_environment_steps)
 
         try:
             observation, _ = env.reset(seed=self.config.training_seed)
@@ -413,13 +423,22 @@ class Trainer:
                         state.latest["evaluation_return_mean"] = mean_return
                         state.latest["evaluation_return_std"] = std_return
 
+                    should_refresh_figures = (
+                        environment_step in figure_refresh_steps
+                        and "q_current_mean" in state.latest
+                    )
+
                     should_record = bool(state.latest) and (
                         environment_step % self.config.metrics_frequency == 0
                         or should_evaluate
+                        or should_refresh_figures
                         or environment_step == self.config.total_environment_steps
                     )
                     if should_record:
                         writer.append(self._metric_row_from_state(state, len(replay), "ok"))
+
+                    if should_refresh_figures:
+                        generate_figures(metrics_path, run_directory / "figures")
 
                     reporter.report(environment_step, state.latest)
 

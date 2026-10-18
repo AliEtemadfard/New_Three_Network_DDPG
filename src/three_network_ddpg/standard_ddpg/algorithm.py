@@ -101,6 +101,7 @@ class DDPGAlgorithm:
         with torch.no_grad():
             target_actions = self.target_actor(batch.next_observations)
             q_target_next = self.target_critic(batch.next_observations, target_actions).flatten()
+            q_current_next = self.critic(batch.next_observations, target_actions).flatten()
             q_target_current = self.target_critic(batch.observations, batch.actions).flatten()
 
         q_current = self.critic(batch.observations, batch.actions).flatten()
@@ -146,6 +147,7 @@ class DDPGAlgorithm:
             q_current_mean=float(q_current.detach().mean()),
             q_current_abs_mean=float(q_current.detach().abs().mean()),
             q_target_current_mean=float(q_target_current.mean()),
+            q_current_next_mean=float(q_current_next.mean()),
             q_target_next_mean=float(q_target_next.mean()),
         )
         return metrics

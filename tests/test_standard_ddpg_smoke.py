@@ -53,6 +53,8 @@ def test_tiny_standard_ddpg_run_checkpoint_resume_and_figures(tmp_path) -> None:
         "network_objectives.png",
         "evaluation_return.png",
         "q_output_comparison.png",
+        "q_prime_plus_q.png",
+        "q_prime_next_plus_q_next.png",
     }
     checkpoint = result.run_directory / "checkpoints" / "last.pt"
     assert list((result.run_directory / "checkpoints").glob("*.pt")) == [checkpoint]
