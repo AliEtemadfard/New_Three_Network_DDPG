@@ -144,6 +144,7 @@ class DDPGAlgorithm:
             self._update_targets()
 
         metrics.update(
+            reward_mean=float(batch.rewards.detach().mean()),
             q_current_mean=float(q_current.detach().mean()),
             q_current_abs_mean=float(q_current.detach().abs().mean()),
             q_target_current_mean=float(q_target_current.mean()),

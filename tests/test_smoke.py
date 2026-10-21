@@ -11,7 +11,15 @@ import torch
 
 from three_network_ddpg.config import ExperimentConfig
 from three_network_ddpg.persistence import load_run_config
-from three_network_ddpg.trainer import Trainer, clone_optimizer_state
+from three_network_ddpg.trainer import (
+    Trainer,
+    _intermediate_figure_steps,
+    clone_optimizer_state,
+)
+
+
+def test_intermediate_figures_are_refreshed_at_steps_over_ten() -> None:
+    assert _intermediate_figure_steps(1_000) == frozenset(range(100, 1_000, 100))
 
 
 def _assert_numpy_rng_equal(before: tuple[object, ...], after: tuple[object, ...]) -> None:
@@ -88,8 +96,8 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         "network_objectives.png",
         "evaluation_return.png",
         "q_output_comparison.png",
-        "q_prime_plus_q.png",
-        "q_prime_next_plus_q_next.png",
+        "q_differences.png",
+        "q_temporal_differences.png",
     }
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))

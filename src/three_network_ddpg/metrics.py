@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ METRIC_FIELDS = (
     "critic_agreement_component",
     "target_td_component",
     "target_consistency_component",
+    "reward_mean",
     "q_current_mean",
     "q_current_abs_mean",
     "q_target_current_mean",
@@ -40,12 +42,41 @@ class MetricsWriter:
 
     def __init__(self, path: Path, *, append: bool = False) -> None:
         self.path = path
+        if append and path.exists() and path.stat().st_size > 0:
+            self._upgrade_schema(path)
         needs_header = not append or not path.exists() or path.stat().st_size == 0
         self._file = path.open("a" if append else "w", newline="", encoding="utf-8")
         self._writer = csv.DictWriter(self._file, fieldnames=METRIC_FIELDS)
         if needs_header:
             self._writer.writeheader()
         self._file.flush()
+
+    @staticmethod
+    def _upgrade_schema(path: Path) -> None:
+        """Atomically add newly introduced metric columns to an older CSV."""
+        with path.open(newline="", encoding="utf-8") as file:
+            reader = csv.DictReader(file)
+            existing_fields = tuple(reader.fieldnames or ())
+            if existing_fields == METRIC_FIELDS:
+                return
+            unknown_fields = set(existing_fields).difference(METRIC_FIELDS)
+            if unknown_fields:
+                names = ", ".join(sorted(unknown_fields))
+                raise ValueError(f"Cannot migrate metrics.csv with unknown fields: {names}")
+            rows = list(reader)
+
+        temporary_path = path.with_name(f".{path.name}.schema.tmp")
+        try:
+            with temporary_path.open("w", newline="", encoding="utf-8") as file:
+                writer = csv.DictWriter(file, fieldnames=METRIC_FIELDS)
+                writer.writeheader()
+                for row in rows:
+                    writer.writerow({field: row.get(field, "") for field in METRIC_FIELDS})
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
 
     def append(self, values: dict[str, Any]) -> None:
         row = {field: values.get(field, "") for field in METRIC_FIELDS}

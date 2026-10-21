@@ -59,13 +59,26 @@ def _paired_series(
     return steps, first_values, second_values
 
 
-def _summed_series(
-    rows: list[dict[str, str]], first_field: str, second_field: str
+def _linear_combination_series(
+    rows: list[dict[str, str]], terms: tuple[tuple[str, float], ...]
 ) -> tuple[list[float], list[float]]:
-    """Return the exact per-row sum of two scalar minibatch means."""
-    steps, first_values, second_values = _paired_series(rows, first_field, second_field)
-    sums = [first + second for first, second in zip(first_values, second_values, strict=True)]
-    return steps, sums
+    """Return an exact linear combination of scalar minibatch means per row."""
+    steps: list[float] = []
+    values: list[float] = []
+    for row in rows:
+        raw_values = [row.get(field, "") for field, _ in terms]
+        if any(raw == "" for raw in raw_values):
+            continue
+        numeric_values = [float(raw) for raw in raw_values]
+        if all(math.isfinite(value) for value in numeric_values):
+            steps.append(float(row["environment_step"]))
+            values.append(
+                sum(
+                    coefficient * value
+                    for (_, coefficient), value in zip(terms, numeric_values, strict=True)
+                )
+            )
+    return steps, values
 
 
 def _metrics_path(run: str | Path) -> Path:
@@ -97,6 +110,8 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         raise ValueError("metrics.csv contains no data rows")
     figures_directory = Path(figures_directory)
     figures_directory.mkdir(parents=True, exist_ok=True)
+    for obsolete_name in ("q_prime_plus_q.png", "q_prime_next_plus_q_next.png"):
+        (figures_directory / obsolete_name).unlink(missing_ok=True)
     created: list[Path] = []
 
     component_candidates = (
@@ -205,34 +220,87 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         gap_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
         created.append(_finish(figure, figures_directory / "q_output_comparison.png"))
 
-    steps, current_q_sums = _summed_series(rows, "q_current_mean", "q_target_current_mean")
-    if steps:
-        figure, axis = plt.subplots(figsize=(9, 5))
-        axis.plot(steps, current_q_sums, color="tab:purple", label="Q'(s, a) + Q(s, a)")
-        axis.set_xlabel("Environment step")
-        axis.set_ylabel("Minibatch mean sum")
-        axis.set_title("Current-state Q' + Q")
-        axis.grid(alpha=0.25)
-        axis.legend()
-        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        created.append(_finish(figure, figures_directory / "q_prime_plus_q.png"))
-
-    steps, next_q_sums = _summed_series(rows, "q_current_next_mean", "q_target_next_mean")
-    if steps:
-        figure, axis = plt.subplots(figsize=(9, 5))
-        axis.plot(
-            steps,
-            next_q_sums,
-            color="tab:brown",
-            label="Q'(s', mu(s')) + Q(s', mu(s'))",
+    current_delta_steps, current_deltas = _linear_combination_series(
+        rows,
+        (("q_target_current_mean", 1.0), ("q_current_mean", -1.0)),
+    )
+    next_delta_steps, next_deltas = _linear_combination_series(
+        rows,
+        (("q_target_next_mean", 1.0), ("q_current_next_mean", -1.0)),
+    )
+    if current_delta_steps and next_delta_steps:
+        figure, (current_axis, next_axis) = plt.subplots(2, 1, figsize=(9, 7), sharex=True)
+        current_axis.plot(
+            current_delta_steps,
+            current_deltas,
+            color="tab:purple",
+            label=r"$\Delta = Q'(s,a)-Q(s,a)$",
         )
-        axis.set_xlabel("Environment step")
-        axis.set_ylabel("Minibatch mean sum")
-        axis.set_title("Next-state Q' next + Q next")
-        axis.grid(alpha=0.25)
-        axis.legend()
-        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        created.append(_finish(figure, figures_directory / "q_prime_next_plus_q_next.png"))
+        current_axis.set_ylabel("Mean Q difference")
+        current_axis.set_title("Current-step target-minus-online Q")
+        current_axis.grid(alpha=0.25)
+        current_axis.legend()
+        current_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+
+        next_axis.plot(
+            next_delta_steps,
+            next_deltas,
+            color="tab:brown",
+            label=r"$\Delta_{+}=Q'(s',\mu(s'))-Q(s',\mu(s'))$",
+        )
+        next_axis.set_xlabel("Environment step")
+        next_axis.set_ylabel("Mean Q difference")
+        next_axis.set_title("Next-step target-minus-online Q")
+        next_axis.grid(alpha=0.25)
+        next_axis.legend()
+        next_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        figure.suptitle("Target-minus-online Q diagnostics (raw; no absolute value)")
+        created.append(_finish(figure, figures_directory / "q_differences.png"))
+
+    critic_delta_steps, critic_deltas = _linear_combination_series(
+        rows,
+        (
+            ("reward_mean", 1.0),
+            ("q_current_next_mean", 1.0),
+            ("q_current_mean", -1.0),
+        ),
+    )
+    target_delta_steps, target_deltas = _linear_combination_series(
+        rows,
+        (
+            ("reward_mean", 1.0),
+            ("q_target_next_mean", 1.0),
+            ("q_target_current_mean", -1.0),
+        ),
+    )
+    if critic_delta_steps and target_delta_steps:
+        figure, (critic_axis, target_axis) = plt.subplots(2, 1, figsize=(9, 7), sharex=True)
+        critic_axis.plot(
+            critic_delta_steps,
+            critic_deltas,
+            color="tab:blue",
+            label=r"$\delta_c=r+Q(s',\mu(s'))-Q(s,a)$",
+        )
+        critic_axis.set_ylabel("Mean delta")
+        critic_axis.set_title("Online critic temporal difference")
+        critic_axis.grid(alpha=0.25)
+        critic_axis.legend()
+        critic_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+
+        target_axis.plot(
+            target_delta_steps,
+            target_deltas,
+            color="tab:orange",
+            label=r"$\delta_t=r+Q'(s',\mu(s'))-Q'(s,a)$",
+        )
+        target_axis.set_xlabel("Environment step")
+        target_axis.set_ylabel("Mean delta")
+        target_axis.set_title("Target critic temporal difference")
+        target_axis.grid(alpha=0.25)
+        target_axis.legend()
+        target_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
+        figure.suptitle("Reward-plus-next-minus-current Q diagnostics (no gamma or mask)")
+        created.append(_finish(figure, figures_directory / "q_temporal_differences.png"))
     return created
 
 

@@ -46,27 +46,25 @@ $$|\overline{Q_c}-\overline{Q_t}|$$
 
 این مقدار `mean(abs(Qc - Qt))` نیست؛ اختلاف‌های مثبت و منفی نمونه‌ها ممکن است همدیگر را خنثی کنند.
 
-## `q_prime_plus_q.png`
+## `q_differences.png`
 
-جمع خروجی Target Critic و Critic روی state و action فعلی:
+در این بخش، علامت $+$ زیرنویس step بعدی است و علامت $'$ شبکه‌ی Target Critic را نشان می‌دهد. تصویر شامل دو subplot است:
 
-$$\operatorname{mean}[Q_t(s,a)]+\operatorname{mean}[Q_c(s,a)]$$
+$$\Delta=\operatorname{mean}[Q_t(s,a)-Q_c(s,a)]$$
 
-که دقیقاً برابر است با:
+$$\Delta_+=\operatorname{mean}[Q_t(s',\mu(s'))-Q_c(s',\mu(s'))]$$
 
-$$\operatorname{mean}[Q_t(s,a)+Q_c(s,a)]$$
+تفاضل‌ها signed هستند؛ قدرمطلق گرفته نمی‌شود.
 
-## `q_prime_next_plus_q_next.png`
+## `q_temporal_differences.png`
 
-جمع خروجی Target Critic و Critic روی next state و همان next action:
+این تصویر نیز شامل دو subplot است:
 
-$$\operatorname{mean}[Q_t(s',\mu(s'))]+\operatorname{mean}[Q_c(s',\mu(s'))]$$
+$$\delta_c=\operatorname{mean}[r+Q_c(s',\mu(s'))-Q_c(s,a)]$$
 
-که دقیقاً برابر است با:
+$$\delta_t=\operatorname{mean}[r+Q_t(s',\mu(s'))-Q_t(s,a)]$$
 
-$$\operatorname{mean}[Q_t(s',\mu(s'))+Q_c(s',\mu(s'))]$$
-
-این دو نمودار نیز raw هستند و smoothing، قدرمطلق، تفریق یا تقسیم در آن‌ها انجام نمی‌شود.
+این دو diagnostic دقیقاً مطابق فرمول بالا هستند؛ $\gamma$ و bootstrap mask به آن‌ها اضافه نمی‌شود و smoothing نیز ندارند.
 
 ## `evaluation_return.png`
 
@@ -108,4 +106,4 @@ DDPG استاندارد `target_critic_loss` ندارد، چون شبکه‌ها
 
 ## به‌روزرسانی نمودارها حین Train
 
-همه‌ی شکل‌ها در ۱۰٪، ۲۰٪، ...، ۹۰٪ آموزش بازتولید می‌شوند و همان فایل‌ها را overwrite می‌کنند. در ۱۰۰٪ نیز شکل‌های نهایی ساخته می‌شوند؛ بنابراین فایل snapshot اضافی ذخیره نمی‌شود.
+همه‌ی شکل‌ها دقیقاً در مرزهای `total_environment_steps / 10`، یعنی ۱۰٪، ۲۰٪، ...، ۹۰٪ آموزش بازتولید می‌شوند و همان فایل‌ها را overwrite می‌کنند. در ۱۰۰٪ نیز شکل‌های نهایی ساخته می‌شوند؛ پس در مجموع حداکثر ده بار ذخیره می‌شوند و فایل snapshot اضافی ساخته نمی‌شود.
