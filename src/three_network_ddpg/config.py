@@ -32,6 +32,7 @@ class ExperimentConfig:
 
     critic_agreement_coefficient: float = 0.01  # notebook alpha
     target_consistency_coefficient: float = 0.1  # notebook lambda_
+    target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
     hidden_layers: tuple[int, ...] = (256, 256)
     activation: str = "relu"
@@ -67,11 +68,6 @@ class ExperimentConfig:
     def from_mapping(cls, values: dict[str, Any]) -> ExperimentConfig:
         """Build a validated config from the notebook's editable dictionary."""
         normalized = dict(values)
-        removed_value_coefficient = normalized.pop("target_value_coefficient", None)
-        if removed_value_coefficient not in (None, 0, 0.0):
-            raise ValueError(
-                "target_value_coefficient was removed from the algorithm and must not be set"
-            )
         for key in ("evaluation_seeds", "hidden_layers", "adam_betas"):
             if key in normalized:
                 normalized[key] = tuple(normalized[key])
@@ -111,6 +107,13 @@ class ExperimentConfig:
         )
         if any(rate <= 0 for rate in learning_rates):
             raise ValueError("All learning rates must be positive")
+        objective_coefficients = (
+            self.critic_agreement_coefficient,
+            self.target_consistency_coefficient,
+            self.target_value_coefficient,
+        )
+        if any(coefficient < 0 for coefficient in objective_coefficients):
+            raise ValueError("Objective coefficients alpha, lambda, and beta cannot be negative")
         if any(coefficient < 0 for coefficient in self.adam_betas):
             raise ValueError("Adam beta values cannot be negative")
         if any(coefficient >= 1 for coefficient in self.adam_betas):

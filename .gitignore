@@ -1,5 +1,6 @@
 # Experiment artifacts (keep only the placeholder)
 outputs/*
+outputs_arian/*
 !outputs/.gitkeep
 notebooks/outputs/
 checkpoints/

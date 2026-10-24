@@ -23,6 +23,7 @@ METRIC_FIELDS = (
     "critic_agreement_component",
     "target_td_component",
     "target_consistency_component",
+    "target_value_component",
     "reward_mean",
     "q_current_mean",
     "q_current_abs_mean",

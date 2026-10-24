@@ -553,6 +553,9 @@ class Trainer:
             torch.cuda.set_rng_state_all(state["torch_cuda"])
 
     def _validate_resume_config(self, saved_config: dict[str, Any]) -> None:
+        saved_config = dict(saved_config)
+        # Checkpoints created before beta was restored are exactly beta=0 runs.
+        saved_config.setdefault("target_value_coefficient", 0.0)
         allowed_changes = {
             "checkpoint_frequency",
             "device",
