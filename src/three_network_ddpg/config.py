@@ -31,6 +31,7 @@ class ExperimentConfig:
     target_critic_update_frequency: int = 1
 
     critic_agreement_coefficient: float = 0.01  # notebook alpha
+    critic_value_coefficient: float = 0.0  # beta_c * mean(sqrt(Q_c(s,a)^2))
     target_consistency_coefficient: float = 0.1  # notebook lambda_
     target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
@@ -109,11 +110,14 @@ class ExperimentConfig:
             raise ValueError("All learning rates must be positive")
         objective_coefficients = (
             self.critic_agreement_coefficient,
+            self.critic_value_coefficient,
             self.target_consistency_coefficient,
             self.target_value_coefficient,
         )
         if any(coefficient < 0 for coefficient in objective_coefficients):
-            raise ValueError("Objective coefficients alpha, lambda, and beta cannot be negative")
+            raise ValueError(
+                "Objective coefficients alpha, beta_c, lambda, and beta cannot be negative"
+            )
         if any(coefficient < 0 for coefficient in self.adam_betas):
             raise ValueError("Adam beta values cannot be negative")
         if any(coefficient >= 1 for coefficient in self.adam_betas):

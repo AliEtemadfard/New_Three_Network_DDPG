@@ -21,6 +21,7 @@ METRIC_FIELDS = (
     "target_critic_loss",
     "critic_td_component",
     "critic_agreement_component",
+    "critic_value_component",
     "target_td_component",
     "target_consistency_component",
     "target_value_component",

@@ -13,7 +13,11 @@ from three_network_ddpg.replay_buffer import ReplayBatch
 def test_objective_terms_match_independent_direct_calculation(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:
-    config = replace(small_config, target_value_coefficient=0.07)
+    config = replace(
+        small_config,
+        critic_value_coefficient=0.06,
+        target_value_coefficient=0.07,
+    )
     q_c = torch.tensor([0.3, -0.2, 0.7, 0.1], requires_grad=True)
     q_t = torch.tensor([0.4, -0.1, 0.2, 0.8], requires_grad=True)
     q_c_next = torch.tensor([0.2, 0.6, -0.4, 0.5], requires_grad=True)
@@ -26,6 +30,7 @@ def test_objective_terms_match_independent_direct_calculation(
     expected_critic_agreement = (
         small_config.critic_agreement_coefficient * ((q_t - q_c) ** 2).sum() / 8
     )
+    expected_critic_value = config.critic_value_coefficient * torch.sqrt(q_c**2).mean()
     expected_target_td = ((reward + small_config.gamma * mask * q_t_next - q_c) ** 2).sum() / 8
     expected_target_consistency = (
         config.target_consistency_coefficient * ((q_t_next - q_c_next) ** 2).sum() / 8
@@ -34,7 +39,11 @@ def test_objective_terms_match_independent_direct_calculation(
 
     torch.testing.assert_close(values.critic_td, expected_critic_td)
     torch.testing.assert_close(values.critic_agreement, expected_critic_agreement)
-    torch.testing.assert_close(values.critic_total, expected_critic_td + expected_critic_agreement)
+    torch.testing.assert_close(values.critic_value, expected_critic_value)
+    torch.testing.assert_close(
+        values.critic_total,
+        expected_critic_td + expected_critic_agreement + expected_critic_value,
+    )
     torch.testing.assert_close(values.target_td, expected_target_td)
     torch.testing.assert_close(values.target_consistency, expected_target_consistency)
     torch.testing.assert_close(values.target_value, expected_target_value)
@@ -47,7 +56,11 @@ def test_objective_terms_match_independent_direct_calculation(
 def test_all_objective_reductions_are_batch_means(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:
-    config = replace(small_config, target_value_coefficient=0.07)
+    config = replace(
+        small_config,
+        critic_value_coefficient=0.06,
+        target_value_coefficient=0.07,
+    )
     zeros = torch.zeros(4)
     ones = torch.ones(4)
     values = objective_values(batch, zeros, zeros, zeros, ones, config)
@@ -55,6 +68,7 @@ def test_all_objective_reductions_are_batch_means(
         (batch.rewards.flatten() + small_config.gamma * batch.bootstrap_mask.flatten() * ones) ** 2
     )
     torch.testing.assert_close(values.critic_td, expected)
+    assert values.critic_value.item() == pytest.approx(0.0)
     torch.testing.assert_close(values.target_td, expected)
     assert values.target_consistency.item() == pytest.approx(
         config.target_consistency_coefficient / 2
@@ -65,7 +79,11 @@ def test_all_objective_reductions_are_batch_means(
 def test_objective_gradients_match_direct_semigradients(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:
-    config = replace(small_config, target_value_coefficient=0.07)
+    config = replace(
+        small_config,
+        critic_value_coefficient=0.06,
+        target_value_coefficient=0.07,
+    )
     q_c = torch.tensor([0.3, -0.2, 0.7, 0.1], requires_grad=True)
     q_t = torch.tensor([0.4, -0.1, 0.2, 0.8], requires_grad=True)
     q_c_next = torch.tensor([0.2, 0.6, -0.4, 0.5], requires_grad=True)
@@ -80,7 +98,9 @@ def test_objective_gradients_match_direct_semigradients(
     residual = reward + small_config.gamma * mask * q_t_next.detach() - q_c.detach()
     batch_size = q_c.numel()
     expected_critic_gradient = (
-        -residual - small_config.critic_agreement_coefficient * (q_t.detach() - q_c.detach())
+        -residual
+        - small_config.critic_agreement_coefficient * (q_t.detach() - q_c.detach())
+        + config.critic_value_coefficient * torch.sign(q_c.detach())
     ) / batch_size
     expected_target_gradient = (
         small_config.gamma * mask * residual
@@ -105,6 +125,29 @@ def test_beta_component_reaches_only_target_next_values(
     torch.testing.assert_close(gradients[3], torch.full((4,), 0.08 / 4))
 
 
+def test_beta_c_component_is_mean_root_q_squared_with_safe_zero_gradient(
+    small_config: ExperimentConfig, batch: ReplayBatch
+) -> None:
+    config = replace(small_config, critic_value_coefficient=0.08)
+    q_c = torch.tensor([-2.0, 0.0, 1.0, 3.0], requires_grad=True)
+    other_outputs = tuple(torch.zeros(4, requires_grad=True) for _ in range(3))
+    values = objective_values(batch, q_c, *other_outputs, config)
+
+    expected = config.critic_value_coefficient * torch.sqrt(q_c.detach() ** 2).mean()
+    gradient = torch.autograd.grad(values.critic_value, q_c)[0]
+
+    torch.testing.assert_close(values.critic_value, expected)
+    torch.testing.assert_close(
+        gradient,
+        torch.tensor([-0.08 / 4, 0.0, 0.08 / 4, 0.08 / 4]),
+    )
+
+
+def test_negative_beta_c_is_rejected() -> None:
+    with pytest.raises(ValueError, match="beta_c"):
+        ExperimentConfig.from_mapping({"critic_value_coefficient": -0.01})
+
+
 def test_negative_beta_is_rejected() -> None:
-    with pytest.raises(ValueError, match="beta cannot be negative"):
+    with pytest.raises(ValueError, match="beta"):
         ExperimentConfig.from_mapping({"target_value_coefficient": -0.01})

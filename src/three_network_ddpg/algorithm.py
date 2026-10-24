@@ -16,6 +16,7 @@ from .replay_buffer import ReplayBatch
 class ObjectiveValues:
     critic_td: torch.Tensor
     critic_agreement: torch.Tensor
+    critic_value: torch.Tensor
     critic_total: torch.Tensor
     target_td: torch.Tensor
     target_consistency: torch.Tensor
@@ -46,6 +47,10 @@ def objective_values(
         (q_target_current.detach() - q_current) ** 2
     )
 
+    # ALGORITHM CHANGE: beta_c regularizes the magnitude of the online Critic output.
+    # abs(q) is exactly sqrt(q**2), with PyTorch's finite zero subgradient at q == 0.
+    critic_value = config.critic_value_coefficient * torch.mean(torch.abs(q_current))
+
     target_residual = reward + mask * config.gamma * q_target_next - q_current.detach()
     target_td = 0.5 * torch.mean(target_residual**2)
     target_consistency = (config.target_consistency_coefficient / 2.0) * torch.mean(
@@ -55,7 +60,8 @@ def objective_values(
     return ObjectiveValues(
         critic_td=critic_td,
         critic_agreement=critic_agreement,
-        critic_total=critic_td + critic_agreement,
+        critic_value=critic_value,
+        critic_total=critic_td + critic_agreement + critic_value,
         target_td=target_td,
         target_consistency=target_consistency,
         target_value=target_value,
@@ -137,6 +143,7 @@ class ThreeNetworkAlgorithm:
             metrics.update(
                 critic_td_component=float(objectives.critic_td.detach()),
                 critic_agreement_component=float(objectives.critic_agreement.detach()),
+                critic_value_component=float(objectives.critic_value.detach()),
                 critic_loss=float(objectives.critic_total.detach()),
             )
 
@@ -158,9 +165,12 @@ class ThreeNetworkAlgorithm:
         # Remove target-phase gradients before actor backpropagation.
         self.target_critic_optimizer.zero_grad(set_to_none=True)
         if update_actor:
-            _set_requires_grad(self.critic, False)
+            # ALGORITHM CHANGE: the Actor now maximizes the independently trained
+            # Target Critic Q_t(s', mu(s')). Freeze Q_t parameters while retaining
+            # its action-input gradient so that the gradient still reaches the Actor.
+            _set_requires_grad(self.target_critic, False)
             try:
-                actor_loss = -self.critic(
+                actor_loss = -self.target_critic(
                     batch.next_observations,
                     self.actor(batch.next_observations),
                 ).mean()
@@ -171,7 +181,7 @@ class ThreeNetworkAlgorithm:
                 self.actor_optimizer.step()
                 metrics["actor_loss"] = float(actor_loss.detach())
             finally:
-                _set_requires_grad(self.critic, True)
+                _set_requires_grad(self.target_critic, True)
 
         metrics.update(
             reward_mean=float(batch.rewards.detach().mean()),

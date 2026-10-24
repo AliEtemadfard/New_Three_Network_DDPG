@@ -556,6 +556,8 @@ class Trainer:
         saved_config = dict(saved_config)
         # Checkpoints created before beta was restored are exactly beta=0 runs.
         saved_config.setdefault("target_value_coefficient", 0.0)
+        # Checkpoints created before beta_c was added are exactly beta_c=0 runs.
+        saved_config.setdefault("critic_value_coefficient", 0.0)
         allowed_changes = {
             "checkpoint_frequency",
             "device",

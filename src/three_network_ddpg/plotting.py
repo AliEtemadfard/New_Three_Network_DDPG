@@ -117,6 +117,7 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     component_candidates = (
         ("critic_td_component", "Critic: TD component"),
         ("critic_agreement_component", "Critic: agreement component"),
+        ("critic_value_component", "Critic: beta_c absolute-value component"),
         ("target_td_component", "Target critic: TD component"),
         ("target_consistency_component", "Target critic: consistency component"),
         ("target_value_component", "Target critic: beta value component"),
