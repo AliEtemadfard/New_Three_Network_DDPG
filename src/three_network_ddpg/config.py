@@ -31,7 +31,7 @@ class ExperimentConfig:
     target_critic_update_frequency: int = 1
 
     critic_agreement_coefficient: float = 0.01  # notebook alpha
-    critic_value_coefficient: float = 0.0  # beta_c * mean(sqrt(Q_c(s,a)^2))
+    critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
     target_consistency_coefficient: float = 0.1  # notebook lambda_
     target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -32,7 +33,7 @@ def objective_values(
     q_target_next: torch.Tensor,
     config: ExperimentConfig,
 ) -> ObjectiveValues:
-    """Calculate all mean-reduced components with the notebook's signs."""
+    """Calculate the objective components with the notebook's signs."""
     reward = batch.rewards.flatten()
     mask = batch.bootstrap_mask.flatten()
     q_current = q_current.flatten()
@@ -47,9 +48,14 @@ def objective_values(
         (q_target_current.detach() - q_current) ** 2
     )
 
-    # ALGORITHM CHANGE: beta_c regularizes the magnitude of the online Critic output.
-    # abs(q) is exactly sqrt(q**2), with PyTorch's finite zero subgradient at q == 0.
-    critic_value = config.critic_value_coefficient * torch.mean(torch.abs(q_current))
+    # ALGORITHM CHANGE: beta_c multiplies the RMS magnitude of the Critic outputs:
+    # sqrt(mean_i(Q_c(s_i, a_i)^2)) = ||q_c||_2 / sqrt(batch_size).
+    # This normalization removes the raw L2 norm's sqrt(batch_size) scaling.
+    critic_value = (
+        config.critic_value_coefficient
+        * torch.linalg.vector_norm(q_current, ord=2)
+        / math.sqrt(q_current.numel())
+    )
 
     target_residual = reward + mask * config.gamma * q_target_next - q_current.detach()
     target_td = 0.5 * torch.mean(target_residual**2)

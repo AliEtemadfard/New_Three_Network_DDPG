@@ -30,7 +30,7 @@ def test_objective_terms_match_independent_direct_calculation(
     expected_critic_agreement = (
         small_config.critic_agreement_coefficient * ((q_t - q_c) ** 2).sum() / 8
     )
-    expected_critic_value = config.critic_value_coefficient * torch.sqrt(q_c**2).mean()
+    expected_critic_value = config.critic_value_coefficient * torch.sqrt(torch.mean(q_c**2))
     expected_target_td = ((reward + small_config.gamma * mask * q_t_next - q_c) ** 2).sum() / 8
     expected_target_consistency = (
         config.target_consistency_coefficient * ((q_t_next - q_c_next) ** 2).sum() / 8
@@ -53,7 +53,7 @@ def test_objective_terms_match_independent_direct_calculation(
     )
 
 
-def test_all_objective_reductions_are_batch_means(
+def test_squared_objective_reductions_are_batch_means(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:
     config = replace(
@@ -98,10 +98,13 @@ def test_objective_gradients_match_direct_semigradients(
     residual = reward + small_config.gamma * mask * q_t_next.detach() - q_c.detach()
     batch_size = q_c.numel()
     expected_critic_gradient = (
-        -residual
-        - small_config.critic_agreement_coefficient * (q_t.detach() - q_c.detach())
-        + config.critic_value_coefficient * torch.sign(q_c.detach())
+        -residual - small_config.critic_agreement_coefficient * (q_t.detach() - q_c.detach())
     ) / batch_size
+    expected_critic_gradient += (
+        config.critic_value_coefficient
+        * q_c.detach()
+        / (torch.sqrt(torch.tensor(batch_size)) * torch.sqrt(torch.sum(q_c.detach() ** 2)))
+    )
     expected_target_gradient = (
         small_config.gamma * mask * residual
         + config.target_consistency_coefficient * (q_t_next.detach() - q_c_next.detach())
@@ -125,7 +128,7 @@ def test_beta_component_reaches_only_target_next_values(
     torch.testing.assert_close(gradients[3], torch.full((4,), 0.08 / 4))
 
 
-def test_beta_c_component_is_mean_root_q_squared_with_safe_zero_gradient(
+def test_beta_c_component_is_root_mean_q_squared_with_safe_zero_gradient(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:
     config = replace(small_config, critic_value_coefficient=0.08)
@@ -133,14 +136,53 @@ def test_beta_c_component_is_mean_root_q_squared_with_safe_zero_gradient(
     other_outputs = tuple(torch.zeros(4, requires_grad=True) for _ in range(3))
     values = objective_values(batch, q_c, *other_outputs, config)
 
-    expected = config.critic_value_coefficient * torch.sqrt(q_c.detach() ** 2).mean()
+    norm = torch.sqrt(torch.sum(q_c.detach() ** 2))
+    root_batch_size = torch.sqrt(torch.tensor(q_c.numel()))
+    expected = config.critic_value_coefficient * norm / root_batch_size
     gradient = torch.autograd.grad(values.critic_value, q_c)[0]
 
     torch.testing.assert_close(values.critic_value, expected)
     torch.testing.assert_close(
         gradient,
-        torch.tensor([-0.08 / 4, 0.0, 0.08 / 4, 0.08 / 4]),
+        config.critic_value_coefficient * q_c.detach() / (root_batch_size * norm),
     )
+
+    zero_q = torch.zeros(4, requires_grad=True)
+    zero_values = objective_values(batch, zero_q, *other_outputs, config)
+    zero_gradient = torch.autograd.grad(zero_values.critic_value, zero_q)[0]
+    torch.testing.assert_close(zero_gradient, torch.zeros_like(zero_q))
+
+
+def test_beta_c_component_is_invariant_to_repeated_batch_size(
+    small_config: ExperimentConfig, batch: ReplayBatch
+) -> None:
+    config = replace(small_config, critic_value_coefficient=0.08)
+    q_c = torch.tensor([-2.0, 0.0, 1.0, 3.0])
+    other_outputs = tuple(torch.zeros(4) for _ in range(3))
+    original = objective_values(batch, q_c, *other_outputs, config)
+
+    doubled_batch = ReplayBatch(
+        *(
+            torch.cat((value, value), dim=0)
+            for value in (
+                batch.observations,
+                batch.actions,
+                batch.rewards,
+                batch.next_observations,
+                batch.terminated,
+                batch.truncated,
+                batch.bootstrap_mask,
+            )
+        )
+    )
+    doubled = objective_values(
+        doubled_batch,
+        q_c.repeat(2),
+        *(output.repeat(2) for output in other_outputs),
+        config,
+    )
+
+    torch.testing.assert_close(doubled.critic_value, original.critic_value)
 
 
 def test_negative_beta_c_is_rejected() -> None:
