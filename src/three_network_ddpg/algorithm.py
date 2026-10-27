@@ -25,6 +25,25 @@ class ObjectiveValues:
     target_total: torch.Tensor
 
 
+def effective_critic_value_coefficient(
+    config: ExperimentConfig,
+    environment_step: int,
+) -> float:
+    """Return beta_c at one environment step for the configured schedule."""
+    if environment_step < 0:
+        raise ValueError("environment_step cannot be negative")
+    initial = config.critic_value_coefficient
+    if config.critic_value_coefficient_schedule == "constant":
+        return initial
+
+    # ADAPTIVE BETA_C CHANGE: keep beta_c at its configured initial value during
+    # replay warmup, then decay it linearly to exactly zero at the final step.
+    decay_span = config.total_environment_steps - config.warmup_steps
+    remaining = config.total_environment_steps - environment_step
+    fraction = min(1.0, max(0.0, remaining / decay_span))
+    return initial * fraction
+
+
 def objective_values(
     batch: ReplayBatch,
     q_current: torch.Tensor,
@@ -32,6 +51,8 @@ def objective_values(
     q_current_next: torch.Tensor,
     q_target_next: torch.Tensor,
     config: ExperimentConfig,
+    *,
+    critic_value_coefficient: float | None = None,
 ) -> ObjectiveValues:
     """Calculate the objective components with the notebook's signs."""
     reward = batch.rewards.flatten()
@@ -51,10 +72,13 @@ def objective_values(
     # ALGORITHM CHANGE: beta_c multiplies the RMS magnitude of the Critic outputs:
     # sqrt(mean_i(Q_c(s_i, a_i)^2)) = ||q_c||_2 / sqrt(batch_size).
     # This normalization removes the raw L2 norm's sqrt(batch_size) scaling.
-    critic_value = (
+    beta_c = (
         config.critic_value_coefficient
-        * torch.linalg.vector_norm(q_current, ord=2)
-        / math.sqrt(q_current.numel())
+        if critic_value_coefficient is None
+        else critic_value_coefficient
+    )
+    critic_value = (
+        beta_c * torch.linalg.vector_norm(q_current, ord=2) / math.sqrt(q_current.numel())
     )
 
     target_residual = reward + mask * config.gamma * q_target_next - q_current.detach()
@@ -118,12 +142,19 @@ class ThreeNetworkAlgorithm:
         self,
         batch: ReplayBatch,
         *,
+        environment_step: int | None = None,
         update_critic: bool = True,
         update_target_critic: bool = True,
         update_actor: bool = True,
     ) -> dict[str, float]:
         """Run critic, target critic, then actor using one sampled minibatch."""
         metrics: dict[str, float] = {}
+        if environment_step is None:
+            if self.config.critic_value_coefficient_schedule != "constant":
+                raise ValueError("environment_step is required for adaptive beta_c")
+            beta_c = self.config.critic_value_coefficient
+        else:
+            beta_c = effective_critic_value_coefficient(self.config, environment_step)
 
         # These outputs are intentionally all computed before either critic optimizer step.
         q_current = self.critic(batch.observations, batch.actions).flatten()
@@ -138,6 +169,7 @@ class ThreeNetworkAlgorithm:
             q_current_next,
             q_target_next,
             self.config,
+            critic_value_coefficient=beta_c,
         )
 
         if update_critic:
@@ -190,6 +222,7 @@ class ThreeNetworkAlgorithm:
                 _set_requires_grad(self.target_critic, True)
 
         metrics.update(
+            critic_value_coefficient_effective=float(beta_c),
             reward_mean=float(batch.rewards.detach().mean()),
             q_current_mean=float(q_current.detach().mean()),
             q_current_abs_mean=float(q_current.detach().abs().mean()),

@@ -397,6 +397,7 @@ class Trainer:
                         state.update_step += 1
                         update_metrics = algorithm.update(
                             replay.sample(self.config.batch_size),
+                            environment_step=environment_step,
                             update_critic=due_critic,
                             update_target_critic=due_target,
                             update_actor=due_actor,
@@ -558,6 +559,8 @@ class Trainer:
         saved_config.setdefault("target_value_coefficient", 0.0)
         # Checkpoints created before beta_c was added are exactly beta_c=0 runs.
         saved_config.setdefault("critic_value_coefficient", 0.0)
+        # Checkpoints created before scheduling used a constant beta_c.
+        saved_config.setdefault("critic_value_coefficient_schedule", "constant")
         allowed_changes = {
             "checkpoint_frequency",
             "device",
@@ -569,6 +572,9 @@ class Trainer:
             "save_checkpoint",
             "total_environment_steps",
         }
+        if self.config.critic_value_coefficient_schedule == "linear_to_zero":
+            # T defines the decay curve; changing it during resume would make beta_c jump.
+            allowed_changes.remove("total_environment_steps")
         current = self.config.to_dict()
         mismatches = {
             key: (saved_config.get(key), current.get(key))

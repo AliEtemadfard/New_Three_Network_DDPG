@@ -32,6 +32,7 @@ class ExperimentConfig:
 
     critic_agreement_coefficient: float = 0.01  # notebook alpha
     critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
+    critic_value_coefficient_schedule: str = "constant"
     target_consistency_coefficient: float = 0.1  # notebook lambda_
     target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
@@ -117,6 +118,17 @@ class ExperimentConfig:
         if any(coefficient < 0 for coefficient in objective_coefficients):
             raise ValueError(
                 "Objective coefficients alpha, beta_c, lambda, and beta cannot be negative"
+            )
+        if self.critic_value_coefficient_schedule not in {"constant", "linear_to_zero"}:
+            raise ValueError(
+                "critic_value_coefficient_schedule must be 'constant' or 'linear_to_zero'"
+            )
+        if (
+            self.critic_value_coefficient_schedule == "linear_to_zero"
+            and self.warmup_steps >= self.total_environment_steps
+        ):
+            raise ValueError(
+                "linear_to_zero beta_c requires warmup_steps < total_environment_steps"
             )
         if any(coefficient < 0 for coefficient in self.adam_betas):
             raise ValueError("Adam beta values cannot be negative")

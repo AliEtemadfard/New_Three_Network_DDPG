@@ -59,6 +59,8 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         progress_frequency=2,
         checkpoint_frequency=2,
         max_episode_steps=3,
+        critic_value_coefficient=0.01,
+        critic_value_coefficient_schedule="linear_to_zero",
         output_root=str(tmp_path / "outputs"),
         save_checkpoint=True,
     )
@@ -104,6 +106,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     assert rows
     assert rows[-1]["environment_step"] == "8"
     assert rows[-1]["evaluation_return_mean"] != ""
+    assert float(rows[-1]["critic_value_coefficient_effective"]) == 0.0
 
     assert trainer.algorithm is not None
     assert trainer.replay_buffer is not None

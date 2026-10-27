@@ -92,11 +92,13 @@ class DDPGAlgorithm:
         self,
         batch: ReplayBatch,
         *,
+        environment_step: int | None = None,
         update_critic: bool = True,
         update_target_critic: bool = True,
         update_actor: bool = True,
     ) -> dict[str, float]:
         """Run critic, actor, then the paired Polyak target-network update."""
+        del environment_step
         metrics: dict[str, float] = {}
         with torch.no_grad():
             target_actions = self.target_actor(batch.next_observations)
