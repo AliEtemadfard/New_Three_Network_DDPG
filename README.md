@@ -15,7 +15,7 @@ jupyter lab
 
 Open `notebooks/main_experiment.ipynb` for the optimized three-network algorithm, or `notebooks/ddpg_experiment.ipynb` for the standard DDPG baseline. Select the **Python (new-three-network-ddpg)** kernel, edit the single `EXPERIMENT` cell, and run the notebook cells in order. Training starts only when you run the labeled training cell.
 
-For the three-person adaptive-$\beta_c$ search, open `notebooks/adaptive_beta_grid_search.ipynb`; each assigned cell runs eight trials sequentially.
+For the updated three-person search without the Critic agreement term, open `notebooks/no_agreement_grid_search.ipynb`; each assigned cell runs the same eight learning-rate trials sequentially, and the final cells display and compare the saved figures.
 
 The standard baseline follows the [original DDPG paper](https://arxiv.org/abs/1509.02971) actor/critic and target-network equations and the [OpenAI Spinning Up PyTorch DDPG](https://spinningup.openai.com/en/latest/algorithms/ddpg.html) defaults and update schedule. Its implementation is isolated under `src/three_network_ddpg/standard_ddpg/`; environment, replay, evaluation, metrics, checkpoint, and comparison plotting infrastructure is shared.
 
