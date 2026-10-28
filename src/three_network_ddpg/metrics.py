@@ -20,7 +20,8 @@ METRIC_FIELDS = (
     "critic_loss",
     "target_critic_loss",
     "critic_td_component",
-    "critic_agreement_component",
+    # REMOVED CRITIC AGREEMENT TERM:
+    # "critic_agreement_component",
     "critic_value_component",
     "critic_value_coefficient_effective",
     "target_td_component",
@@ -62,7 +63,10 @@ class MetricsWriter:
             existing_fields = tuple(reader.fieldnames or ())
             if existing_fields == METRIC_FIELDS:
                 return
-            unknown_fields = set(existing_fields).difference(METRIC_FIELDS)
+            # Older runs may contain the now-removed agreement metric. Drop it
+            # during the atomic schema upgrade instead of blocking resume.
+            retired_fields = {"critic_agreement_component"}
+            unknown_fields = set(existing_fields).difference(METRIC_FIELDS, retired_fields)
             if unknown_fields:
                 names = ", ".join(sorted(unknown_fields))
                 raise ValueError(f"Cannot migrate metrics.csv with unknown fields: {names}")

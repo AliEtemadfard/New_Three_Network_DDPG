@@ -30,7 +30,8 @@ class ExperimentConfig:
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
 
-    critic_agreement_coefficient: float = 0.01  # notebook alpha
+    # REMOVED CRITIC AGREEMENT TERM: retained only to load older configs; it is a no-op.
+    critic_agreement_coefficient: float = 0.0
     critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
     critic_value_coefficient_schedule: str = "constant"
     target_consistency_coefficient: float = 0.1  # notebook lambda_
@@ -110,15 +111,14 @@ class ExperimentConfig:
         if any(rate <= 0 for rate in learning_rates):
             raise ValueError("All learning rates must be positive")
         objective_coefficients = (
-            self.critic_agreement_coefficient,
+            # REMOVED CRITIC AGREEMENT TERM:
+            # self.critic_agreement_coefficient,
             self.critic_value_coefficient,
             self.target_consistency_coefficient,
             self.target_value_coefficient,
         )
         if any(coefficient < 0 for coefficient in objective_coefficients):
-            raise ValueError(
-                "Objective coefficients alpha, beta_c, lambda, and beta cannot be negative"
-            )
+            raise ValueError("Objective coefficients beta_c, lambda, and beta cannot be negative")
         if self.critic_value_coefficient_schedule not in {"constant", "linear_to_zero"}:
             raise ValueError(
                 "critic_value_coefficient_schedule must be 'constant' or 'linear_to_zero'"

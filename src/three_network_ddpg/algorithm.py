@@ -16,7 +16,8 @@ from .replay_buffer import ReplayBatch
 @dataclass(frozen=True)
 class ObjectiveValues:
     critic_td: torch.Tensor
-    critic_agreement: torch.Tensor
+    # REMOVED CRITIC AGREEMENT TERM:
+    # critic_agreement: torch.Tensor
     critic_value: torch.Tensor
     critic_total: torch.Tensor
     target_td: torch.Tensor
@@ -65,9 +66,10 @@ def objective_values(
     critic_bootstrap = reward + mask * config.gamma * q_target_next.detach()
     critic_td = 0.5 * torch.mean((critic_bootstrap - q_current) ** 2)
 
-    critic_agreement = (config.critic_agreement_coefficient / 2.0) * torch.mean(
-        (q_target_current.detach() - q_current) ** 2
-    )
+    # REMOVED CRITIC AGREEMENT TERM:
+    # critic_agreement = (config.critic_agreement_coefficient / 2.0) * torch.mean(
+    #     (q_target_current.detach() - q_current) ** 2
+    # )
 
     # ALGORITHM CHANGE: beta_c multiplies the RMS magnitude of the Critic outputs:
     # sqrt(mean_i(Q_c(s_i, a_i)^2)) = ||q_c||_2 / sqrt(batch_size).
@@ -89,9 +91,11 @@ def objective_values(
     target_value = config.target_value_coefficient * torch.mean(q_target_next)
     return ObjectiveValues(
         critic_td=critic_td,
-        critic_agreement=critic_agreement,
+        # REMOVED CRITIC AGREEMENT TERM:
+        # critic_agreement=critic_agreement,
         critic_value=critic_value,
-        critic_total=critic_td + critic_agreement + critic_value,
+        # The Critic now contains only its TD term and adaptive RMS-Q regularizer.
+        critic_total=critic_td + critic_value,
         target_td=target_td,
         target_consistency=target_consistency,
         target_value=target_value,
@@ -180,7 +184,8 @@ class ThreeNetworkAlgorithm:
             self.critic_optimizer.step()
             metrics.update(
                 critic_td_component=float(objectives.critic_td.detach()),
-                critic_agreement_component=float(objectives.critic_agreement.detach()),
+                # REMOVED CRITIC AGREEMENT TERM:
+                # critic_agreement_component=float(objectives.critic_agreement.detach()),
                 critic_value_component=float(objectives.critic_value.detach()),
                 critic_loss=float(objectives.critic_total.detach()),
             )

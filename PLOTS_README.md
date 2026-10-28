@@ -9,7 +9,7 @@
 - $s,a,r,s'$ به‌ترتیب observation، action، reward و next observation هستند.
 - $m=1-\mathrm{terminated}$ ماسک bootstrap است؛ truncation همچنان bootstrap می‌شود.
 - $\operatorname{sg}[x]$ یعنی `detach` یا توقف گرادیان.
-- در تنظیم فعلی: $\gamma=0.99$، $\alpha=0.01$ و $\lambda=0.1$.
+- در تنظیم فعلی: $\gamma=0.99$ و $\lambda=0.1$؛ ترم $\alpha$ از Critic حذف شده است.
 
 ## `objective_components.png`
 
@@ -18,7 +18,7 @@
 | خط نمودار | مقدار دقیق |
 |---|---|
 | `critic_td_component` | $\frac{1}{2}\operatorname{mean}[(r+m\gamma\operatorname{sg}[Q_t(s',\operatorname{sg}[\mu(s')])]-Q_c(s,a))^2]$ |
-| `critic_agreement_component` | $\frac{\alpha}{2}\operatorname{mean}[(\operatorname{sg}[Q_t(s,a)]-Q_c(s,a))^2]$ |
+| ~~`critic_agreement_component`~~ | **Removed:** the Critic agreement term is commented out and no longer recorded. |
 | `critic_value_component` | $\beta_c\sqrt{\frac{1}{B}\sum_{i=1}^{B} Q_c(s_i,a_i)^2}=\beta_c\lVert\mathbf q_c\rVert_2/\sqrt{B}$ |
 | `target_td_component` | $\frac{1}{2}\operatorname{mean}[(r+m\gamma Q_t(s',\operatorname{sg}[\mu(s')])-\operatorname{sg}[Q_c(s,a)])^2]$ |
 | `target_consistency_component` | $\frac{\lambda}{2}\operatorname{mean}[(Q_t(s',\operatorname{sg}[\mu(s')])-\operatorname{sg}[Q_c(s',\operatorname{sg}[\mu(s')])])^2]$ |
@@ -28,7 +28,7 @@
 
 | خط نمودار | مقدار دقیق |
 |---|---|
-| `critic_loss` | `critic_td_component + critic_agreement_component + critic_value_component` |
+| `critic_loss` | `critic_td_component + critic_value_component` |
 | `target_critic_loss` | `target_td_component + target_consistency_component + target_value_component` |
 | `actor_loss` | $-\operatorname{mean}[Q_t(s',\mu(s'))]$ |
 

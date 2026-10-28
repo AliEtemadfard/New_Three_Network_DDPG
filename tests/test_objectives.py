@@ -30,9 +30,10 @@ def test_objective_terms_match_independent_direct_calculation(
     reward = batch.rewards[:, 0]
     mask = batch.bootstrap_mask[:, 0]
     expected_critic_td = ((reward + small_config.gamma * mask * q_t_next - q_c) ** 2).sum() / 8
-    expected_critic_agreement = (
-        small_config.critic_agreement_coefficient * ((q_t - q_c) ** 2).sum() / 8
-    )
+    # REMOVED CRITIC AGREEMENT TERM:
+    # expected_critic_agreement = (
+    #     small_config.critic_agreement_coefficient * ((q_t - q_c) ** 2).sum() / 8
+    # )
     expected_critic_value = config.critic_value_coefficient * torch.sqrt(torch.mean(q_c**2))
     expected_target_td = ((reward + small_config.gamma * mask * q_t_next - q_c) ** 2).sum() / 8
     expected_target_consistency = (
@@ -41,11 +42,12 @@ def test_objective_terms_match_independent_direct_calculation(
     expected_target_value = config.target_value_coefficient * q_t_next.mean()
 
     torch.testing.assert_close(values.critic_td, expected_critic_td)
-    torch.testing.assert_close(values.critic_agreement, expected_critic_agreement)
+    # REMOVED CRITIC AGREEMENT TERM:
+    # torch.testing.assert_close(values.critic_agreement, expected_critic_agreement)
     torch.testing.assert_close(values.critic_value, expected_critic_value)
     torch.testing.assert_close(
         values.critic_total,
-        expected_critic_td + expected_critic_agreement + expected_critic_value,
+        expected_critic_td + expected_critic_value,
     )
     torch.testing.assert_close(values.target_td, expected_target_td)
     torch.testing.assert_close(values.target_consistency, expected_target_consistency)
@@ -100,9 +102,10 @@ def test_objective_gradients_match_direct_semigradients(
     mask = batch.bootstrap_mask.flatten()
     residual = reward + small_config.gamma * mask * q_t_next.detach() - q_c.detach()
     batch_size = q_c.numel()
-    expected_critic_gradient = (
-        -residual - small_config.critic_agreement_coefficient * (q_t.detach() - q_c.detach())
-    ) / batch_size
+    # REMOVED CRITIC AGREEMENT TERM:
+    # The previous gradient also subtracted
+    # alpha * (q_t.detach() - q_c.detach()) / batch_size.
+    expected_critic_gradient = -residual / batch_size
     expected_critic_gradient += (
         config.critic_value_coefficient
         * q_c.detach()
@@ -154,6 +157,35 @@ def test_beta_c_component_is_root_mean_q_squared_with_safe_zero_gradient(
     zero_values = objective_values(batch, zero_q, *other_outputs, config)
     zero_gradient = torch.autograd.grad(zero_values.critic_value, zero_q)[0]
     torch.testing.assert_close(zero_gradient, torch.zeros_like(zero_q))
+
+
+def test_removed_critic_agreement_coefficient_is_a_no_op(
+    small_config: ExperimentConfig,
+    batch: ReplayBatch,
+) -> None:
+    q_c = torch.tensor([0.3, -0.2, 0.7, 0.1])
+    q_t = torch.tensor([0.4, -0.1, 0.2, 0.8])
+    q_c_next = torch.tensor([0.2, 0.6, -0.4, 0.5])
+    q_t_next = torch.tensor([0.1, 0.9, -0.2, 0.3])
+    without_agreement = objective_values(
+        batch,
+        q_c,
+        q_t,
+        q_c_next,
+        q_t_next,
+        replace(small_config, critic_agreement_coefficient=0.0),
+    )
+    with_legacy_value = objective_values(
+        batch,
+        q_c,
+        q_t,
+        q_c_next,
+        q_t_next,
+        replace(small_config, critic_agreement_coefficient=999.0),
+    )
+
+    torch.testing.assert_close(with_legacy_value.critic_total, without_agreement.critic_total)
+    assert not hasattr(with_legacy_value, "critic_agreement")
 
 
 def test_beta_c_component_is_invariant_to_repeated_batch_size(

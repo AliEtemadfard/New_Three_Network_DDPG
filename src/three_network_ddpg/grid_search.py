@@ -76,7 +76,8 @@ TRIAL_FIELDS = (
     "runtime_seconds",
     "actor_learning_rate",
     "critic_learning_rate",
-    "critic_agreement_coefficient",
+    # REMOVED CRITIC AGREEMENT TERM:
+    # "critic_agreement_coefficient",
     "critic_value_coefficient",
     "target_critic_learning_rate",
     "target_consistency_coefficient",
@@ -96,7 +97,8 @@ LEADERBOARD_FIELDS = (
     "evaluation_auc_mean",
     "actor_learning_rate",
     "critic_learning_rate",
-    "critic_agreement_coefficient",
+    # REMOVED CRITIC AGREEMENT TERM:
+    # "critic_agreement_coefficient",
     "critic_value_coefficient",
     "target_critic_learning_rate",
     "target_consistency_coefficient",
@@ -152,7 +154,8 @@ def build_grid_plan(
     ``shared_critic_learning_rates`` is the strict shared-rate mode used by the
     team beta_c search: every trial assigns the same learning rate to the
     Critic and Target Critic. It cannot be mixed with the independent paired
-    axes.
+    axes. The coefficient member of legacy ``critic_lr_coefficient_pairs`` is
+    accepted only for manifest compatibility and no longer affects the loss.
     """
     _validate_search_name(search_name)
     actor_rates = _unique_floats(actor_learning_rates, "actor learning rates")
@@ -379,7 +382,8 @@ def _trial_rows(plan: GridSearchPlan, last_k: int) -> list[dict[str, Any]]:
                 "runtime_seconds": summary.get("runtime_seconds"),
                 "actor_learning_rate": config.actor_learning_rate,
                 "critic_learning_rate": config.critic_learning_rate,
-                "critic_agreement_coefficient": config.critic_agreement_coefficient,
+                # REMOVED CRITIC AGREEMENT TERM:
+                # "critic_agreement_coefficient": config.critic_agreement_coefficient,
                 "critic_value_coefficient": config.critic_value_coefficient,
                 "target_critic_learning_rate": config.target_critic_learning_rate,
                 "target_consistency_coefficient": config.target_consistency_coefficient,
@@ -432,7 +436,8 @@ def _leaderboard_rows(
                 "evaluation_auc_mean": _mean(aucs),
                 "actor_learning_rate": first["actor_learning_rate"],
                 "critic_learning_rate": first["critic_learning_rate"],
-                "critic_agreement_coefficient": first["critic_agreement_coefficient"],
+                # REMOVED CRITIC AGREEMENT TERM:
+                # "critic_agreement_coefficient": first["critic_agreement_coefficient"],
                 "critic_value_coefficient": first["critic_value_coefficient"],
                 "target_critic_learning_rate": first["target_critic_learning_rate"],
                 "target_consistency_coefficient": first["target_consistency_coefficient"],
@@ -501,8 +506,7 @@ def run_grid_search(
         print(
             f"[{index}/{len(plan.trials)}] {trial.trial_id}: starting on {resolved_device} | "
             f"actor_lr={trial.config.actor_learning_rate:g} | "
-            f"critic_lr/alpha={trial.config.critic_learning_rate:g}/"
-            f"{trial.config.critic_agreement_coefficient:g} | "
+            f"critic_lr={trial.config.critic_learning_rate:g} | "
             f"target_lr/lambda={trial.config.target_critic_learning_rate:g}/"
             f"{trial.config.target_consistency_coefficient:g}"
         )
@@ -569,7 +573,8 @@ def leaderboard_html(search_directory: str | Path, *, limit: int = 20) -> str:
         "score_std",
         "actor_learning_rate",
         "critic_learning_rate",
-        "critic_agreement_coefficient",
+        # REMOVED CRITIC AGREEMENT TERM:
+        # "critic_agreement_coefficient",
         "critic_value_coefficient",
         "target_critic_learning_rate",
         "target_consistency_coefficient",
