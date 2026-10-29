@@ -153,6 +153,37 @@ def test_beta_c_component_is_root_mean_q_squared_with_safe_zero_gradient(
     torch.testing.assert_close(zero_gradient, torch.zeros_like(zero_q))
 
 
+def test_beta_c_component_uses_only_current_state_critic_values(
+    small_config: ExperimentConfig, batch: ReplayBatch
+) -> None:
+    config = replace(small_config, critic_value_coefficient=0.08)
+    q_current = torch.tensor([-2.0, 0.0, 1.0, 3.0], requires_grad=True)
+    q_target_current = torch.tensor([4.0, 5.0, 6.0, 7.0], requires_grad=True)
+    q_current_next = torch.tensor([8.0, 9.0, 10.0, 11.0], requires_grad=True)
+    q_target_next = torch.tensor([12.0, 13.0, 14.0, 15.0], requires_grad=True)
+
+    values = objective_values(
+        batch,
+        q_current,
+        q_target_current,
+        q_current_next,
+        q_target_next,
+        config,
+    )
+    gradients = torch.autograd.grad(
+        values.critic_value,
+        (q_current, q_target_current, q_current_next, q_target_next),
+        allow_unused=True,
+    )
+
+    assert gradients[0] is not None
+    assert gradients[1:] == (None, None, None)
+    torch.testing.assert_close(
+        values.critic_value,
+        config.critic_value_coefficient * torch.sqrt(torch.mean(q_current.detach() ** 2)),
+    )
+
+
 def test_beta_c_component_is_invariant_to_repeated_batch_size(
     small_config: ExperimentConfig, batch: ReplayBatch
 ) -> None:

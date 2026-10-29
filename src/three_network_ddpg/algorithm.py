@@ -48,9 +48,11 @@ def objective_values(
         (q_target_current.detach() - q_current) ** 2
     )
 
-    # ALGORITHM CHANGE: beta_c multiplies the RMS magnitude of the Critic outputs:
-    # sqrt(mean_i(Q_c(s_i, a_i)^2)) = ||q_c||_2 / sqrt(batch_size).
-    # This normalization removes the raw L2 norm's sqrt(batch_size) scaling.
+    # ALGORITHM CONTRACT - CURRENT-STATE CRITIC REGULARIZER:
+    # Add beta_c * RMS(Q_c(s, a)) to the online Critic objective. q_current is
+    # evaluated on the replay batch's current (state, action); q_current_next
+    # must not enter this term. Dividing the L2 norm by sqrt(batch_size) gives
+    # sqrt(mean_i(Q_c(s_i, a_i)^2)) and removes raw norm scaling with batch size.
     critic_value = (
         config.critic_value_coefficient
         * torch.linalg.vector_norm(q_current, ord=2)
@@ -171,8 +173,8 @@ class ThreeNetworkAlgorithm:
         # Remove target-phase gradients before actor backpropagation.
         self.target_critic_optimizer.zero_grad(set_to_none=True)
         if update_actor:
-            # ALGORITHM CHANGE: the Actor now maximizes the independently trained
-            # Target Critic Q_t(s', mu(s')). Freeze Q_t parameters while retaining
+            # ALGORITHM CONTRACT - TARGET-NEXT-STATE ACTOR OBJECTIVE:
+            # Minimize -mean(Q_t(s', mu(s'))). Freeze Q_t parameters while retaining
             # its action-input gradient so that the gradient still reaches the Actor.
             _set_requires_grad(self.target_critic, False)
             try:
