@@ -21,7 +21,6 @@ class ObjectiveValues:
     critic_total: torch.Tensor
     target_td: torch.Tensor
     target_consistency: torch.Tensor
-    target_value: torch.Tensor
     target_total: torch.Tensor
 
 
@@ -64,7 +63,6 @@ def objective_values(
     target_consistency = (config.target_consistency_coefficient / 2.0) * torch.mean(
         (q_target_next - q_current_next.detach()) ** 2
     )
-    target_value = config.target_value_coefficient * torch.mean(q_target_next)
     return ObjectiveValues(
         critic_td=critic_td,
         critic_agreement=critic_agreement,
@@ -72,8 +70,8 @@ def objective_values(
         critic_total=critic_td + critic_agreement + critic_value,
         target_td=target_td,
         target_consistency=target_consistency,
-        target_value=target_value,
-        target_total=target_td + target_consistency + target_value,
+        # ALGORITHM CONTRACT: no value-magnitude regularizer is applied to Q_t.
+        target_total=target_td + target_consistency,
     )
 
 
@@ -166,7 +164,6 @@ class ThreeNetworkAlgorithm:
             metrics.update(
                 target_td_component=float(objectives.target_td.detach()),
                 target_consistency_component=float(objectives.target_consistency.detach()),
-                target_value_component=float(objectives.target_value.detach()),
                 target_critic_loss=float(objectives.target_total.detach()),
             )
 

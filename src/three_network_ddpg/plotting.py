@@ -120,7 +120,6 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         ("critic_value_component", "Critic: beta_c RMS-Q component"),
         ("target_td_component", "Target critic: TD component"),
         ("target_consistency_component", "Target critic: consistency component"),
-        ("target_value_component", "Target critic: beta value component"),
     )
     component_fields = [
         (field, title) for field, title in component_candidates if _series(rows, field)[1]

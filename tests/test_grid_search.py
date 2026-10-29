@@ -27,7 +27,6 @@ def _base_experiment(tmp_path: Path) -> dict[str, object]:
         "actor_update_frequency": 3,
         "critic_update_frequency": 1,
         "target_critic_update_frequency": 1,
-        "target_value_coefficient": 0.0,
         "metrics_frequency": 1,
         "progress_frequency": 1,
         "evaluation_frequency": 5,

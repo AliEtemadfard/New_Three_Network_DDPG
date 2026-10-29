@@ -161,7 +161,6 @@ target_critic_update_frequency = 1
 critic_agreement_coefficient = 0.01
 critic_value_coefficient = 0.0  # beta_c baseline
 target_consistency_coefficient = 0.1
-target_value_coefficient = 0.0
 
 batch_size = 256
 warmup_steps = 25_000

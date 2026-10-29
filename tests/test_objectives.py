@@ -16,7 +16,6 @@ def test_objective_terms_match_independent_direct_calculation(
     config = replace(
         small_config,
         critic_value_coefficient=0.06,
-        target_value_coefficient=0.07,
     )
     q_c = torch.tensor([0.3, -0.2, 0.7, 0.1], requires_grad=True)
     q_t = torch.tensor([0.4, -0.1, 0.2, 0.8], requires_grad=True)
@@ -35,7 +34,6 @@ def test_objective_terms_match_independent_direct_calculation(
     expected_target_consistency = (
         config.target_consistency_coefficient * ((q_t_next - q_c_next) ** 2).sum() / 8
     )
-    expected_target_value = config.target_value_coefficient * q_t_next.mean()
 
     torch.testing.assert_close(values.critic_td, expected_critic_td)
     torch.testing.assert_close(values.critic_agreement, expected_critic_agreement)
@@ -46,10 +44,9 @@ def test_objective_terms_match_independent_direct_calculation(
     )
     torch.testing.assert_close(values.target_td, expected_target_td)
     torch.testing.assert_close(values.target_consistency, expected_target_consistency)
-    torch.testing.assert_close(values.target_value, expected_target_value)
     torch.testing.assert_close(
         values.target_total,
-        expected_target_td + expected_target_consistency + expected_target_value,
+        expected_target_td + expected_target_consistency,
     )
 
 
@@ -59,7 +56,6 @@ def test_squared_objective_reductions_are_batch_means(
     config = replace(
         small_config,
         critic_value_coefficient=0.06,
-        target_value_coefficient=0.07,
     )
     zeros = torch.zeros(4)
     ones = torch.ones(4)
@@ -73,7 +69,6 @@ def test_squared_objective_reductions_are_batch_means(
     assert values.target_consistency.item() == pytest.approx(
         config.target_consistency_coefficient / 2
     )
-    assert values.target_value.item() == pytest.approx(config.target_value_coefficient)
 
 
 def test_objective_gradients_match_direct_semigradients(
@@ -82,7 +77,6 @@ def test_objective_gradients_match_direct_semigradients(
     config = replace(
         small_config,
         critic_value_coefficient=0.06,
-        target_value_coefficient=0.07,
     )
     q_c = torch.tensor([0.3, -0.2, 0.7, 0.1], requires_grad=True)
     q_t = torch.tensor([0.4, -0.1, 0.2, 0.8], requires_grad=True)
@@ -108,24 +102,10 @@ def test_objective_gradients_match_direct_semigradients(
     expected_target_gradient = (
         small_config.gamma * mask * residual
         + config.target_consistency_coefficient * (q_t_next.detach() - q_c_next.detach())
-        + config.target_value_coefficient
     ) / batch_size
 
     torch.testing.assert_close(critic_gradient, expected_critic_gradient)
     torch.testing.assert_close(target_gradient, expected_target_gradient)
-
-
-def test_beta_component_reaches_only_target_next_values(
-    small_config: ExperimentConfig, batch: ReplayBatch
-) -> None:
-    config = replace(small_config, target_value_coefficient=0.08)
-    outputs = tuple(torch.zeros(4, requires_grad=True) for _ in range(4))
-    values = objective_values(batch, *outputs, config)
-
-    gradients = torch.autograd.grad(values.target_value, outputs, allow_unused=True)
-
-    assert gradients[:3] == (None, None, None)
-    torch.testing.assert_close(gradients[3], torch.full((4,), 0.08 / 4))
 
 
 def test_beta_c_component_is_root_mean_q_squared_with_safe_zero_gradient(
@@ -221,6 +201,8 @@ def test_negative_beta_c_is_rejected() -> None:
         ExperimentConfig.from_mapping({"critic_value_coefficient": -0.01})
 
 
-def test_negative_beta_is_rejected() -> None:
-    with pytest.raises(ValueError, match="beta"):
-        ExperimentConfig.from_mapping({"target_value_coefficient": -0.01})
+def test_retired_target_value_coefficient_is_ignored() -> None:
+    config = ExperimentConfig.from_mapping(
+        {"target_value_coefficient": 123.0, "evaluation_episodes": 5}
+    )
+    assert "target_value_coefficient" not in config.to_dict()

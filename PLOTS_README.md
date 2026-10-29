@@ -22,19 +22,17 @@
 | `critic_value_component` | $\beta_c\sqrt{\frac{1}{B}\sum_{i=1}^{B} Q_c(s_i,a_i)^2}=\beta_c\lVert\mathbf q_c\rVert_2/\sqrt{B}$ |
 | `target_td_component` | $\frac{1}{2}\operatorname{mean}[(r+m\gamma Q_t(s',\operatorname{sg}[\mu(s')])-\operatorname{sg}[Q_c(s,a)])^2]$ |
 | `target_consistency_component` | $\frac{\lambda}{2}\operatorname{mean}[(Q_t(s',\operatorname{sg}[\mu(s')])-\operatorname{sg}[Q_c(s',\operatorname{sg}[\mu(s')])])^2]$ |
-| `target_value_component` | $\beta\operatorname{mean}[Q_t(s',\operatorname{sg}[\mu(s')])]$ |
 
 ## `network_objectives.png`
 
 | خط نمودار | مقدار دقیق |
 |---|---|
 | `critic_loss` | `critic_td_component + critic_agreement_component + critic_value_component` |
-| `target_critic_loss` | `target_td_component + target_consistency_component + target_value_component` |
+| `target_critic_loss` | `target_td_component + target_consistency_component` |
 | `actor_loss` | $-\operatorname{mean}[Q_t(s',\mu(s'))]$ |
 
 Lossهای Critic و Target Critic از خروجی‌های قبل از آپدیت محاسبه می‌شوند. Actor loss بعد از آپدیت آن دو و با Target Critic جدید محاسبه می‌شود.
 `critic_value_component` نامنفی است و مقدار `critic_value_coefficient=0` آن را خاموش می‌کند. این ترم RMS خروجی Critic در minibatch است و با تقسیم نرم L2 بر $\sqrt{B}$ نسبت به تکرار batch ناوردا می‌ماند. در کد `torch.linalg.vector_norm(Q_c) / sqrt(Q_c.numel())` همان $\sqrt{\operatorname{mean}(Q_c^2)}$ را با subgradient محدود در بردار صفر محاسبه می‌کند.
-`target_value_component` علامت‌دار است: اگر میانگین $Q_t^+$ منفی باشد، خود این مؤلفه هم منفی می‌شود. مقدار `target_value_coefficient=0` آن را خاموش می‌کند.
 
 ## `q_output_comparison.png`
 

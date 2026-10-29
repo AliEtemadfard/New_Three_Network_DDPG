@@ -554,8 +554,8 @@ class Trainer:
 
     def _validate_resume_config(self, saved_config: dict[str, Any]) -> None:
         saved_config = dict(saved_config)
-        # Checkpoints created before beta was restored are exactly beta=0 runs.
-        saved_config.setdefault("target_value_coefficient", 0.0)
+        # Backward compatibility: the Target-Critic value term has been removed.
+        saved_config.pop("target_value_coefficient", None)
         # Checkpoints created before beta_c was added are exactly beta_c=0 runs.
         saved_config.setdefault("critic_value_coefficient", 0.0)
         allowed_changes = {

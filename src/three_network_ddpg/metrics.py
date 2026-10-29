@@ -24,7 +24,6 @@ METRIC_FIELDS = (
     "critic_value_component",
     "target_td_component",
     "target_consistency_component",
-    "target_value_component",
     "reward_mean",
     "q_current_mean",
     "q_current_abs_mean",
@@ -37,6 +36,8 @@ METRIC_FIELDS = (
     "replay_size",
     "status",
 )
+
+RETIRED_METRIC_FIELDS = {"target_value_component"}
 
 
 class MetricsWriter:
@@ -61,7 +62,9 @@ class MetricsWriter:
             existing_fields = tuple(reader.fieldnames or ())
             if existing_fields == METRIC_FIELDS:
                 return
-            unknown_fields = set(existing_fields).difference(METRIC_FIELDS)
+            unknown_fields = set(existing_fields).difference(
+                (*METRIC_FIELDS, *RETIRED_METRIC_FIELDS)
+            )
             if unknown_fields:
                 names = ", ".join(sorted(unknown_fields))
                 raise ValueError(f"Cannot migrate metrics.csv with unknown fields: {names}")
