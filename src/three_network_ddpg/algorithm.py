@@ -37,12 +37,20 @@ def effective_critic_value_coefficient(
     if config.critic_value_coefficient_schedule == "constant":
         return initial
 
-    # ADAPTIVE BETA_C CHANGE: keep beta_c at its configured initial value during
-    # replay warmup, then decay it linearly to exactly zero at the final step.
-    decay_span = config.total_environment_steps - config.warmup_steps
-    remaining = config.total_environment_steps - environment_step
+    # Keep beta_c at its initial value during replay warmup, then decay it on an
+    # independently configured horizon.  ``linear_to_zero`` preserves the
+    # historical behavior; ``linear_to_floor`` remains positive after decay.
+    decay_end_step = config.critic_value_decay_end_step or config.total_environment_steps
+    decay_span = decay_end_step - config.warmup_steps
+    remaining = decay_end_step - environment_step
     fraction = min(1.0, max(0.0, remaining / decay_span))
-    return initial * fraction
+    decayed = initial * fraction
+    floor = (
+        config.critic_value_coefficient_floor
+        if config.critic_value_coefficient_schedule == "linear_to_floor"
+        else 0.0
+    )
+    return max(floor, decayed)
 
 
 def objective_values(

@@ -238,6 +238,27 @@ def test_adaptive_beta_c_decays_linearly_from_warmup_to_final_step(
     assert effective_critic_value_coefficient(config, 120) == pytest.approx(0.0)
 
 
+def test_adaptive_beta_c_matches_500k_horizon_then_holds_positive_floor(
+    small_config: ExperimentConfig,
+) -> None:
+    config = replace(
+        small_config,
+        total_environment_steps=200,
+        warmup_steps=20,
+        critic_value_coefficient=0.08,
+        critic_value_coefficient_schedule="linear_to_floor",
+        critic_value_coefficient_floor=0.01,
+        critic_value_decay_end_step=100,
+    )
+
+    assert effective_critic_value_coefficient(config, 0) == pytest.approx(0.08)
+    assert effective_critic_value_coefficient(config, 20) == pytest.approx(0.08)
+    assert effective_critic_value_coefficient(config, 60) == pytest.approx(0.04)
+    assert effective_critic_value_coefficient(config, 100) == pytest.approx(0.01)
+    assert effective_critic_value_coefficient(config, 150) == pytest.approx(0.01)
+    assert effective_critic_value_coefficient(config, 200) == pytest.approx(0.01)
+
+
 def test_objective_accepts_effective_adaptive_beta_c(
     small_config: ExperimentConfig,
     batch: ReplayBatch,
@@ -262,13 +283,24 @@ def test_negative_beta_c_is_rejected() -> None:
         ExperimentConfig.from_mapping({"critic_value_coefficient": -0.01})
 
 
+def test_beta_c_floor_must_not_exceed_initial_value() -> None:
+    with pytest.raises(ValueError, match="floor cannot exceed"):
+        ExperimentConfig.from_mapping(
+            {
+                "critic_value_coefficient": 0.01,
+                "critic_value_coefficient_schedule": "linear_to_floor",
+                "critic_value_coefficient_floor": 0.02,
+            }
+        )
+
+
 def test_unknown_beta_c_schedule_is_rejected() -> None:
     with pytest.raises(ValueError, match="critic_value_coefficient_schedule"):
         ExperimentConfig.from_mapping({"critic_value_coefficient_schedule": "cosine"})
 
 
 def test_adaptive_beta_c_requires_training_after_warmup() -> None:
-    with pytest.raises(ValueError, match="warmup_steps < total_environment_steps"):
+    with pytest.raises(ValueError, match="warmup_steps < critic_value_decay_end_step"):
         ExperimentConfig.from_mapping(
             {
                 "total_environment_steps": 10,

@@ -34,6 +34,8 @@ class ExperimentConfig:
     critic_agreement_coefficient: float = 0.0
     critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
     critic_value_coefficient_schedule: str = "constant"
+    critic_value_coefficient_floor: float = 0.0
+    critic_value_decay_end_step: int | None = None
     target_consistency_coefficient: float = 0.1  # notebook lambda_
     target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
@@ -119,16 +121,33 @@ class ExperimentConfig:
         )
         if any(coefficient < 0 for coefficient in objective_coefficients):
             raise ValueError("Objective coefficients beta_c, lambda, and beta cannot be negative")
-        if self.critic_value_coefficient_schedule not in {"constant", "linear_to_zero"}:
+        if self.critic_value_coefficient_floor < 0:
+            raise ValueError("critic_value_coefficient_floor cannot be negative")
+        if self.critic_value_coefficient_floor > self.critic_value_coefficient:
             raise ValueError(
-                "critic_value_coefficient_schedule must be 'constant' or 'linear_to_zero'"
+                "critic_value_coefficient_floor cannot exceed critic_value_coefficient"
+            )
+        valid_beta_c_schedules = {"constant", "linear_to_zero", "linear_to_floor"}
+        if self.critic_value_coefficient_schedule not in valid_beta_c_schedules:
+            raise ValueError(
+                "critic_value_coefficient_schedule must be 'constant', "
+                "'linear_to_zero', or 'linear_to_floor'"
             )
         if (
             self.critic_value_coefficient_schedule == "linear_to_zero"
-            and self.warmup_steps >= self.total_environment_steps
+            and self.critic_value_coefficient_floor != 0.0
+        ):
+            raise ValueError("linear_to_zero requires critic_value_coefficient_floor=0")
+        decay_end_step = self.critic_value_decay_end_step or self.total_environment_steps
+        if self.critic_value_decay_end_step is not None and self.critic_value_decay_end_step <= 0:
+            raise ValueError("critic_value_decay_end_step must be positive or None")
+        if (
+            self.critic_value_coefficient_schedule != "constant"
+            and self.warmup_steps >= decay_end_step
         ):
             raise ValueError(
-                "linear_to_zero beta_c requires warmup_steps < total_environment_steps"
+                "adaptive beta_c requires warmup_steps < critic_value_decay_end_step "
+                "(or total_environment_steps when no decay end is set)"
             )
         if any(coefficient < 0 for coefficient in self.adam_betas):
             raise ValueError("Adam beta values cannot be negative")

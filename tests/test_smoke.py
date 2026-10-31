@@ -194,6 +194,7 @@ def test_main_notebook_executes_through_evaluation_with_tiny_config(tmp_path) ->
             "progress_frequency": 2,
             "checkpoint_frequency": 2,
             "max_episode_steps": 3,
+            "device": "cpu",
             "output_root": str(tmp_path / "notebook-outputs"),
         }
     )

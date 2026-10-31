@@ -561,6 +561,9 @@ class Trainer:
         saved_config.setdefault("critic_value_coefficient", 0.0)
         # Checkpoints created before scheduling used a constant beta_c.
         saved_config.setdefault("critic_value_coefficient_schedule", "constant")
+        # Older checkpoints did not support a positive floor or independent decay horizon.
+        saved_config.setdefault("critic_value_coefficient_floor", 0.0)
+        saved_config.setdefault("critic_value_decay_end_step", None)
         allowed_changes = {
             "checkpoint_frequency",
             "device",
@@ -572,8 +575,11 @@ class Trainer:
             "save_checkpoint",
             "total_environment_steps",
         }
-        if self.config.critic_value_coefficient_schedule == "linear_to_zero":
-            # T defines the decay curve; changing it during resume would make beta_c jump.
+        if (
+            self.config.critic_value_coefficient_schedule != "constant"
+            and self.config.critic_value_decay_end_step is None
+        ):
+            # Without an explicit decay end, T defines the curve; changing it would jump beta_c.
             allowed_changes.remove("total_environment_steps")
         current = self.config.to_dict()
         mismatches = {
