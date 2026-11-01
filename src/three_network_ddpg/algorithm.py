@@ -67,11 +67,11 @@ def objective_values(
         critic_td=critic_td,
         critic_agreement=critic_agreement,
         critic_value=critic_value,
-        critic_total=critic_td + critic_agreement + critic_value,
+        critic_total=(config.critic_td_coefficient * critic_td + critic_agreement + critic_value),
         target_td=target_td,
         target_consistency=target_consistency,
         # ALGORITHM CONTRACT: no value-magnitude regularizer is applied to Q_t.
-        target_total=target_td + target_consistency,
+        target_total=config.target_td_coefficient * target_td + target_consistency,
     )
 
 

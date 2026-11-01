@@ -30,6 +30,8 @@ class ExperimentConfig:
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
 
+    critic_td_coefficient: float = 1.0  # notebook kappa_c
+    target_td_coefficient: float = 1.0  # notebook kappa_t
     critic_agreement_coefficient: float = 0.01  # notebook alpha
     critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
     target_consistency_coefficient: float = 0.1  # notebook lambda_
@@ -110,6 +112,12 @@ class ExperimentConfig:
         )
         if any(rate <= 0 for rate in learning_rates):
             raise ValueError("All learning rates must be positive")
+        td_coefficients = (
+            self.critic_td_coefficient,
+            self.target_td_coefficient,
+        )
+        if any(coefficient <= 0 for coefficient in td_coefficients):
+            raise ValueError("Critic and Target-Critic TD coefficients must be positive")
         objective_coefficients = (
             self.critic_agreement_coefficient,
             self.critic_value_coefficient,

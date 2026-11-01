@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from three_network_ddpg.grid_search import (
+    build_explicit_grid_plan,
     build_grid_plan,
     read_grid_leaderboard,
     refresh_grid_reports,
@@ -98,6 +99,67 @@ def test_shared_critic_grid_rejects_independent_critic_axes(tmp_path: Path) -> N
             critic_lr_coefficient_pairs=[(1e-3, 0.01)],
             target_lr_coefficient_pairs=[(1e-3, 0.1)],
             actor_learning_rates=[1e-5],
+            training_seeds=[1],
+        )
+
+
+def test_explicit_grid_builds_only_curated_objective_combinations(tmp_path: Path) -> None:
+    base = _base_experiment(tmp_path)
+    base.update(
+        {
+            "actor_learning_rate": 2.5e-6,
+            "critic_learning_rate": 5e-4,
+            "target_critic_learning_rate": 5e-4,
+        }
+    )
+    plan = build_explicit_grid_plan(
+        search_name="explicit-objective-grid",
+        base_experiment=base,
+        trial_overrides=[
+            {
+                "critic_td_coefficient": 1.0,
+                "target_td_coefficient": 1.0,
+                "critic_agreement_coefficient": 0.01,
+                "critic_value_coefficient": 0.0001,
+            },
+            {
+                "critic_td_coefficient": 2.0,
+                "target_td_coefficient": 2.0,
+                "critic_agreement_coefficient": 0.0,
+                "critic_value_coefficient": 0.0,
+                "actor_update_frequency": 2,
+            },
+        ],
+        training_seeds=[1, 2],
+    )
+
+    assert plan.combination_count == 2
+    assert plan.seed_count == 2
+    assert len(plan.trials) == 4
+    assert [trial.combo_id for trial in plan.trials] == [
+        "combo-001",
+        "combo-001",
+        "combo-002",
+        "combo-002",
+    ]
+    assert {trial.config.critic_td_coefficient for trial in plan.trials} == {1.0, 2.0}
+    assert all(trial.config.device == "cpu" for trial in plan.trials)
+
+
+def test_explicit_grid_rejects_duplicate_or_runner_managed_overrides(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="unique combinations"):
+        build_explicit_grid_plan(
+            search_name="duplicate-explicit-grid",
+            base_experiment=_base_experiment(tmp_path),
+            trial_overrides=[{"critic_td_coefficient": 1.0}] * 2,
+            training_seeds=[1],
+        )
+
+    with pytest.raises(ValueError, match="runner-managed"):
+        build_explicit_grid_plan(
+            search_name="invalid-explicit-grid",
+            base_experiment=_base_experiment(tmp_path),
+            trial_overrides=[{"training_seed": 99}],
             training_seeds=[1],
         )
 

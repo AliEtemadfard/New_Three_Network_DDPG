@@ -4,6 +4,7 @@ from .config import ExperimentConfig
 from .grid_search import (
     GridSearchPlan,
     GridSearchResult,
+    build_explicit_grid_plan,
     build_grid_plan,
     leaderboard_html,
     read_grid_leaderboard,
@@ -18,6 +19,7 @@ __all__ = [
     "GridSearchResult",
     "Trainer",
     "TrainingResult",
+    "build_explicit_grid_plan",
     "build_grid_plan",
     "leaderboard_html",
     "read_grid_leaderboard",
