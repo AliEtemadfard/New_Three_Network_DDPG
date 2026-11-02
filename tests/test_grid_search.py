@@ -8,11 +8,80 @@ from types import SimpleNamespace
 import pytest
 
 from three_network_ddpg.grid_search import (
+    build_explicit_grid_plan,
     build_grid_plan,
     read_grid_leaderboard,
     refresh_grid_reports,
     run_grid_search,
 )
+
+
+def test_explicit_grid_plan_keeps_coupled_lr_and_distance_combinations(
+    tmp_path: Path,
+) -> None:
+    plan = build_explicit_grid_plan(
+        search_name="curated-distance-actor-grid",
+        base_experiment=_base_experiment(tmp_path),
+        trial_overrides=[
+            {
+                "target_consistency_coefficient": 0.1,
+                "target_critic_learning_rate": 5e-4,
+                "actor_update_frequency": 1,
+            },
+            {
+                "target_consistency_coefficient": 0.1,
+                "target_critic_learning_rate": 5e-4,
+                "actor_update_frequency": 2,
+            },
+            {
+                "target_consistency_coefficient": 1.0,
+                "target_critic_learning_rate": 1e-4,
+                "actor_update_frequency": 1,
+            },
+            {
+                "target_consistency_coefficient": 1.0,
+                "target_critic_learning_rate": 1e-4,
+                "actor_update_frequency": 2,
+            },
+        ],
+        training_seeds=[1],
+    )
+
+    assert plan.combination_count == 4
+    assert len(plan.trials) == 4
+    assert {
+        (
+            trial.config.target_consistency_coefficient,
+            trial.config.target_critic_learning_rate,
+            trial.config.actor_update_frequency,
+        )
+        for trial in plan.trials
+    } == {
+        (0.1, 5e-4, 1),
+        (0.1, 5e-4, 2),
+        (1.0, 1e-4, 1),
+        (1.0, 1e-4, 2),
+    }
+
+
+def test_explicit_grid_plan_rejects_duplicate_and_runner_managed_overrides(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="unique combinations"):
+        build_explicit_grid_plan(
+            search_name="duplicate-curated-grid",
+            base_experiment=_base_experiment(tmp_path),
+            trial_overrides=[{"actor_update_frequency": 1}] * 2,
+            training_seeds=[1],
+        )
+
+    with pytest.raises(ValueError, match="runner-managed fields"):
+        build_explicit_grid_plan(
+            search_name="reserved-curated-grid",
+            base_experiment=_base_experiment(tmp_path),
+            trial_overrides=[{"training_seed": 2}],
+            training_seeds=[1],
+        )
 
 
 def _base_experiment(tmp_path: Path) -> dict[str, object]:

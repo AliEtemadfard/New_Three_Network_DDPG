@@ -123,7 +123,14 @@ def test_q_diagnostic_series_match_the_requested_signed_formulas() -> None:
 def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> None:
     path = tmp_path / "metrics.csv"
     old_fields = tuple(
-        field for field in METRIC_FIELDS if field not in {"reward_mean", "target_value_component"}
+        field
+        for field in METRIC_FIELDS
+        if field
+        not in {
+            "reward_mean",
+            "target_consistency_coefficient_effective",
+            "target_value_component",
+        }
     )
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=old_fields)
@@ -137,6 +144,7 @@ def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> No
         rows = list(csv.DictReader(file))
         assert tuple(rows[0]) == METRIC_FIELDS
     assert rows[0]["reward_mean"] == ""
+    assert rows[0]["target_consistency_coefficient_effective"] == ""
     assert rows[0]["target_value_component"] == ""
     assert rows[1]["reward_mean"] == "1.5"
 

@@ -24,6 +24,7 @@ METRIC_FIELDS = (
     # "critic_agreement_component",
     "critic_value_component",
     "critic_value_coefficient_effective",
+    "target_consistency_coefficient_effective",
     "target_td_component",
     "target_consistency_component",
     "target_value_component",

@@ -61,6 +61,10 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         max_episode_steps=3,
         critic_value_coefficient=0.01,
         critic_value_coefficient_schedule="linear_to_zero",
+        target_consistency_coefficient=0.1,
+        target_consistency_coefficient_schedule="linear_to_floor",
+        target_consistency_coefficient_floor=0.02,
+        target_consistency_decay_end_step=8,
         output_root=str(tmp_path / "outputs"),
         save_checkpoint=True,
     )
@@ -107,6 +111,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     assert rows[-1]["environment_step"] == "8"
     assert rows[-1]["evaluation_return_mean"] != ""
     assert float(rows[-1]["critic_value_coefficient_effective"]) == 0.0
+    assert float(rows[-1]["target_consistency_coefficient_effective"]) == 0.02
 
     assert trainer.algorithm is not None
     assert trainer.replay_buffer is not None

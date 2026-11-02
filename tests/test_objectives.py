@@ -7,6 +7,7 @@ import torch
 
 from three_network_ddpg.algorithm import (
     effective_critic_value_coefficient,
+    effective_target_consistency_coefficient,
     objective_values,
 )
 from three_network_ddpg.config import ExperimentConfig
@@ -238,6 +239,23 @@ def test_adaptive_beta_c_decays_linearly_from_warmup_to_final_step(
     assert effective_critic_value_coefficient(config, 120) == pytest.approx(0.0)
 
 
+def test_constant_beta_c_does_not_change_with_environment_step(
+    small_config: ExperimentConfig,
+) -> None:
+    config = replace(
+        small_config,
+        total_environment_steps=500_000,
+        critic_value_coefficient=1e-5,
+        critic_value_coefficient_schedule="constant",
+    )
+
+    for environment_step in (0, 25_000, 250_000, 500_000, 750_000):
+        assert effective_critic_value_coefficient(
+            config,
+            environment_step,
+        ) == pytest.approx(1e-5)
+
+
 def test_adaptive_beta_c_matches_500k_horizon_then_holds_positive_floor(
     small_config: ExperimentConfig,
 ) -> None:
@@ -278,6 +296,45 @@ def test_objective_accepts_effective_adaptive_beta_c(
     assert values.critic_value.item() == pytest.approx(0.02 * torch.sqrt(torch.mean(q_c**2)).item())
 
 
+def test_adaptive_target_consistency_interpolates_from_initial_value_to_floor(
+    small_config: ExperimentConfig,
+) -> None:
+    config = replace(
+        small_config,
+        total_environment_steps=100,
+        warmup_steps=20,
+        target_consistency_coefficient=0.2,
+        target_consistency_coefficient_schedule="linear_to_floor",
+        target_consistency_coefficient_floor=0.02,
+        target_consistency_decay_end_step=100,
+    )
+
+    assert effective_target_consistency_coefficient(config, 0) == pytest.approx(0.2)
+    assert effective_target_consistency_coefficient(config, 20) == pytest.approx(0.2)
+    assert effective_target_consistency_coefficient(config, 60) == pytest.approx(0.11)
+    assert effective_target_consistency_coefficient(config, 100) == pytest.approx(0.02)
+    assert effective_target_consistency_coefficient(config, 150) == pytest.approx(0.02)
+
+
+def test_objective_accepts_effective_target_consistency_coefficient(
+    small_config: ExperimentConfig,
+    batch: ReplayBatch,
+) -> None:
+    zeros = torch.zeros(4)
+    ones = torch.ones(4)
+    values = objective_values(
+        batch,
+        zeros,
+        zeros,
+        zeros,
+        ones,
+        small_config,
+        target_consistency_coefficient=0.02,
+    )
+
+    assert values.target_consistency.item() == pytest.approx(0.01)
+
+
 def test_negative_beta_c_is_rejected() -> None:
     with pytest.raises(ValueError, match="beta_c"):
         ExperimentConfig.from_mapping({"critic_value_coefficient": -0.01})
@@ -297,6 +354,33 @@ def test_beta_c_floor_must_not_exceed_initial_value() -> None:
 def test_unknown_beta_c_schedule_is_rejected() -> None:
     with pytest.raises(ValueError, match="critic_value_coefficient_schedule"):
         ExperimentConfig.from_mapping({"critic_value_coefficient_schedule": "cosine"})
+
+
+def test_target_consistency_floor_must_not_exceed_initial_value() -> None:
+    with pytest.raises(ValueError, match="floor cannot exceed"):
+        ExperimentConfig.from_mapping(
+            {
+                "target_consistency_coefficient": 0.1,
+                "target_consistency_coefficient_schedule": "linear_to_floor",
+                "target_consistency_coefficient_floor": 0.2,
+            }
+        )
+
+
+def test_unknown_target_consistency_schedule_is_rejected() -> None:
+    with pytest.raises(ValueError, match="target_consistency_coefficient_schedule"):
+        ExperimentConfig.from_mapping({"target_consistency_coefficient_schedule": "cosine"})
+
+
+def test_adaptive_target_consistency_requires_training_after_warmup() -> None:
+    with pytest.raises(ValueError, match="warmup_steps < target_consistency_decay_end_step"):
+        ExperimentConfig.from_mapping(
+            {
+                "total_environment_steps": 10,
+                "warmup_steps": 10,
+                "target_consistency_coefficient_schedule": "linear_to_zero",
+            }
+        )
 
 
 def test_adaptive_beta_c_requires_training_after_warmup() -> None:

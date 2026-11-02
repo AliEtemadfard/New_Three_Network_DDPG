@@ -564,6 +564,10 @@ class Trainer:
         # Older checkpoints did not support a positive floor or independent decay horizon.
         saved_config.setdefault("critic_value_coefficient_floor", 0.0)
         saved_config.setdefault("critic_value_decay_end_step", None)
+        # Older checkpoints used a constant target-consistency coefficient.
+        saved_config.setdefault("target_consistency_coefficient_schedule", "constant")
+        saved_config.setdefault("target_consistency_coefficient_floor", 0.0)
+        saved_config.setdefault("target_consistency_decay_end_step", None)
         allowed_changes = {
             "checkpoint_frequency",
             "device",
@@ -575,11 +579,16 @@ class Trainer:
             "save_checkpoint",
             "total_environment_steps",
         }
-        if (
+        beta_uses_total_horizon = (
             self.config.critic_value_coefficient_schedule != "constant"
             and self.config.critic_value_decay_end_step is None
-        ):
-            # Without an explicit decay end, T defines the curve; changing it would jump beta_c.
+        )
+        lambda_uses_total_horizon = (
+            self.config.target_consistency_coefficient_schedule != "constant"
+            and self.config.target_consistency_decay_end_step is None
+        )
+        if beta_uses_total_horizon or lambda_uses_total_horizon:
+            # Without explicit decay ends, T defines a curve; changing it would jump a coefficient.
             allowed_changes.remove("total_environment_steps")
         current = self.config.to_dict()
         mismatches = {

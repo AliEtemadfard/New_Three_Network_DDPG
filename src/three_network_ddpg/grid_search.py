@@ -75,12 +75,16 @@ TRIAL_FIELDS = (
     "evaluation_auc",
     "runtime_seconds",
     "actor_learning_rate",
+    "actor_update_frequency",
     "critic_learning_rate",
     # REMOVED CRITIC AGREEMENT TERM:
     # "critic_agreement_coefficient",
     "critic_value_coefficient",
     "target_critic_learning_rate",
     "target_consistency_coefficient",
+    "target_consistency_coefficient_schedule",
+    "target_consistency_coefficient_floor",
+    "target_consistency_decay_end_step",
     "run_directory",
     "failure",
 )
@@ -96,12 +100,16 @@ LEADERBOARD_FIELDS = (
     "final_evaluation_return_mean",
     "evaluation_auc_mean",
     "actor_learning_rate",
+    "actor_update_frequency",
     "critic_learning_rate",
     # REMOVED CRITIC AGREEMENT TERM:
     # "critic_agreement_coefficient",
     "critic_value_coefficient",
     "target_critic_learning_rate",
     "target_consistency_coefficient",
+    "target_consistency_coefficient_schedule",
+    "target_consistency_coefficient_floor",
+    "target_consistency_decay_end_step",
 )
 
 
@@ -230,6 +238,76 @@ def build_grid_plan(
                     config=ExperimentConfig.from_mapping(values),
                 )
             )
+    return GridSearchPlan(search_name, search_directory, tuple(trials))
+
+
+def build_explicit_grid_plan(
+    *,
+    search_name: str,
+    base_experiment: Mapping[str, Any],
+    trial_overrides: Sequence[Mapping[str, Any]],
+    training_seeds: Sequence[int],
+) -> GridSearchPlan:
+    """Build a curated grid where each combination is an explicit override map.
+
+    This is useful for controlled grids whose axes are intentionally coupled,
+    such as selecting a target-critic learning rate for each distance
+    coefficient while independently comparing actor update frequencies.
+    """
+    _validate_search_name(search_name)
+    if not trial_overrides:
+        raise ValueError("trial_overrides cannot be empty")
+
+    seeds = tuple(int(seed) for seed in training_seeds)
+    if not seeds or len(set(seeds)) != len(seeds):
+        raise ValueError("training_seeds must be non-empty and unique")
+    if any(seed < 0 for seed in seeds):
+        raise ValueError("training_seeds cannot be negative")
+
+    base = dict(base_experiment)
+    base.pop("resolved_device", None)
+    output_root = Path(base.pop("output_root", "outputs")).expanduser().resolve()
+    base.pop("experiment_name", None)
+    base.pop("training_seed", None)
+    search_directory = output_root / "grid_searches" / search_name
+    runs_root = search_directory / "runs"
+
+    reserved = {"experiment_name", "output_root", "resolved_device", "training_seed"}
+    seen_combinations: set[str] = set()
+    trials: list[GridTrial] = []
+    for combo_index, raw_overrides in enumerate(trial_overrides, start=1):
+        overrides = dict(raw_overrides)
+        invalid = sorted(reserved.intersection(overrides))
+        if invalid:
+            raise ValueError(
+                "trial overrides cannot set runner-managed fields: " + ", ".join(invalid)
+            )
+
+        resolved_combination = {**base, **overrides}
+        combination_key = json.dumps(
+            _json_normalized(resolved_combination), sort_keys=True, separators=(",", ":")
+        )
+        if combination_key in seen_combinations:
+            raise ValueError("trial_overrides must resolve to unique combinations")
+        seen_combinations.add(combination_key)
+
+        combo_id = f"combo-{combo_index:03d}"
+        for seed in seeds:
+            trial_id = f"{combo_id}_seed-{seed}"
+            values = {
+                **resolved_combination,
+                "experiment_name": trial_id,
+                "output_root": str(runs_root),
+                "training_seed": seed,
+            }
+            trials.append(
+                GridTrial(
+                    combo_id=combo_id,
+                    trial_id=trial_id,
+                    config=ExperimentConfig.from_mapping(values),
+                )
+            )
+
     return GridSearchPlan(search_name, search_directory, tuple(trials))
 
 
@@ -381,12 +459,20 @@ def _trial_rows(plan: GridSearchPlan, last_k: int) -> list[dict[str, Any]]:
                 **metrics,
                 "runtime_seconds": summary.get("runtime_seconds"),
                 "actor_learning_rate": config.actor_learning_rate,
+                "actor_update_frequency": config.actor_update_frequency,
                 "critic_learning_rate": config.critic_learning_rate,
                 # REMOVED CRITIC AGREEMENT TERM:
                 # "critic_agreement_coefficient": config.critic_agreement_coefficient,
                 "critic_value_coefficient": config.critic_value_coefficient,
                 "target_critic_learning_rate": config.target_critic_learning_rate,
                 "target_consistency_coefficient": config.target_consistency_coefficient,
+                "target_consistency_coefficient_schedule": (
+                    config.target_consistency_coefficient_schedule
+                ),
+                "target_consistency_coefficient_floor": (
+                    config.target_consistency_coefficient_floor
+                ),
+                "target_consistency_decay_end_step": config.target_consistency_decay_end_step,
                 "run_directory": str(run_directory) if run_directory is not None else "",
                 "failure": summary.get("failure") or "",
             }
@@ -435,12 +521,20 @@ def _leaderboard_rows(
                 "final_evaluation_return_mean": _mean(finals),
                 "evaluation_auc_mean": _mean(aucs),
                 "actor_learning_rate": first["actor_learning_rate"],
+                "actor_update_frequency": first["actor_update_frequency"],
                 "critic_learning_rate": first["critic_learning_rate"],
                 # REMOVED CRITIC AGREEMENT TERM:
                 # "critic_agreement_coefficient": first["critic_agreement_coefficient"],
                 "critic_value_coefficient": first["critic_value_coefficient"],
                 "target_critic_learning_rate": first["target_critic_learning_rate"],
                 "target_consistency_coefficient": first["target_consistency_coefficient"],
+                "target_consistency_coefficient_schedule": first[
+                    "target_consistency_coefficient_schedule"
+                ],
+                "target_consistency_coefficient_floor": first[
+                    "target_consistency_coefficient_floor"
+                ],
+                "target_consistency_decay_end_step": first["target_consistency_decay_end_step"],
             }
         )
 
@@ -506,9 +600,12 @@ def run_grid_search(
         print(
             f"[{index}/{len(plan.trials)}] {trial.trial_id}: starting on {resolved_device} | "
             f"actor_lr={trial.config.actor_learning_rate:g} | "
+            f"actor_frequency={trial.config.actor_update_frequency} | "
             f"critic_lr={trial.config.critic_learning_rate:g} | "
             f"target_lr/lambda={trial.config.target_critic_learning_rate:g}/"
-            f"{trial.config.target_consistency_coefficient:g}"
+            f"{trial.config.target_consistency_coefficient:g} | "
+            f"lambda_schedule={trial.config.target_consistency_coefficient_schedule} | "
+            f"lambda_floor={trial.config.target_consistency_coefficient_floor:g}"
         )
         trainer: Trainer | None = None
         try:
@@ -572,12 +669,16 @@ def leaderboard_html(search_directory: str | Path, *, limit: int = 20) -> str:
         "score_mean",
         "score_std",
         "actor_learning_rate",
+        "actor_update_frequency",
         "critic_learning_rate",
         # REMOVED CRITIC AGREEMENT TERM:
         # "critic_agreement_coefficient",
         "critic_value_coefficient",
         "target_critic_learning_rate",
         "target_consistency_coefficient",
+        "target_consistency_coefficient_schedule",
+        "target_consistency_coefficient_floor",
+        "target_consistency_decay_end_step",
     )
     header = "".join(f"<th>{html.escape(column)}</th>" for column in columns)
     body = "".join(

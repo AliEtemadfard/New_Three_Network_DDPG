@@ -37,6 +37,9 @@ class ExperimentConfig:
     critic_value_coefficient_floor: float = 0.0
     critic_value_decay_end_step: int | None = None
     target_consistency_coefficient: float = 0.1  # notebook lambda_
+    target_consistency_coefficient_schedule: str = "constant"
+    target_consistency_coefficient_floor: float = 0.0
+    target_consistency_decay_end_step: int | None = None
     target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
     hidden_layers: tuple[int, ...] = (256, 256)
@@ -147,6 +150,40 @@ class ExperimentConfig:
         ):
             raise ValueError(
                 "adaptive beta_c requires warmup_steps < critic_value_decay_end_step "
+                "(or total_environment_steps when no decay end is set)"
+            )
+        if self.target_consistency_coefficient_floor < 0:
+            raise ValueError("target_consistency_coefficient_floor cannot be negative")
+        if self.target_consistency_coefficient_floor > self.target_consistency_coefficient:
+            raise ValueError(
+                "target_consistency_coefficient_floor cannot exceed target_consistency_coefficient"
+            )
+        valid_lambda_schedules = {"constant", "linear_to_zero", "linear_to_floor"}
+        if self.target_consistency_coefficient_schedule not in valid_lambda_schedules:
+            raise ValueError(
+                "target_consistency_coefficient_schedule must be 'constant', "
+                "'linear_to_zero', or 'linear_to_floor'"
+            )
+        if (
+            self.target_consistency_coefficient_schedule == "linear_to_zero"
+            and self.target_consistency_coefficient_floor != 0.0
+        ):
+            raise ValueError("linear_to_zero requires target_consistency_coefficient_floor=0")
+        lambda_decay_end_step = (
+            self.target_consistency_decay_end_step or self.total_environment_steps
+        )
+        if (
+            self.target_consistency_decay_end_step is not None
+            and self.target_consistency_decay_end_step <= 0
+        ):
+            raise ValueError("target_consistency_decay_end_step must be positive or None")
+        if (
+            self.target_consistency_coefficient_schedule != "constant"
+            and self.warmup_steps >= lambda_decay_end_step
+        ):
+            raise ValueError(
+                "adaptive target consistency requires "
+                "warmup_steps < target_consistency_decay_end_step "
                 "(or total_environment_steps when no decay end is set)"
             )
         if any(coefficient < 0 for coefficient in self.adam_betas):

@@ -26,6 +26,24 @@ class ObjectiveValues:
     target_total: torch.Tensor
 
 
+def _effective_linear_coefficient(
+    *,
+    initial: float,
+    schedule: str,
+    floor: float,
+    warmup_steps: int,
+    decay_end_step: int,
+    environment_step: int,
+) -> float:
+    if schedule == "constant":
+        return initial
+    decay_span = decay_end_step - warmup_steps
+    remaining = decay_end_step - environment_step
+    fraction = min(1.0, max(0.0, remaining / decay_span))
+    decayed = initial * fraction
+    return max(floor if schedule == "linear_to_floor" else 0.0, decayed)
+
+
 def effective_critic_value_coefficient(
     config: ExperimentConfig,
     environment_step: int,
@@ -33,24 +51,39 @@ def effective_critic_value_coefficient(
     """Return beta_c at one environment step for the configured schedule."""
     if environment_step < 0:
         raise ValueError("environment_step cannot be negative")
-    initial = config.critic_value_coefficient
-    if config.critic_value_coefficient_schedule == "constant":
-        return initial
-
     # Keep beta_c at its initial value during replay warmup, then decay it on an
     # independently configured horizon.  ``linear_to_zero`` preserves the
     # historical behavior; ``linear_to_floor`` remains positive after decay.
     decay_end_step = config.critic_value_decay_end_step or config.total_environment_steps
+    return _effective_linear_coefficient(
+        initial=config.critic_value_coefficient,
+        schedule=config.critic_value_coefficient_schedule,
+        floor=config.critic_value_coefficient_floor,
+        warmup_steps=config.warmup_steps,
+        decay_end_step=decay_end_step,
+        environment_step=environment_step,
+    )
+
+
+def effective_target_consistency_coefficient(
+    config: ExperimentConfig,
+    environment_step: int,
+) -> float:
+    """Return lambda at one environment step for the configured schedule."""
+    if environment_step < 0:
+        raise ValueError("environment_step cannot be negative")
+    decay_end_step = config.target_consistency_decay_end_step or config.total_environment_steps
+    initial = config.target_consistency_coefficient
+    schedule = config.target_consistency_coefficient_schedule
+    if schedule == "constant":
+        return initial
     decay_span = decay_end_step - config.warmup_steps
     remaining = decay_end_step - environment_step
     fraction = min(1.0, max(0.0, remaining / decay_span))
-    decayed = initial * fraction
-    floor = (
-        config.critic_value_coefficient_floor
-        if config.critic_value_coefficient_schedule == "linear_to_floor"
-        else 0.0
-    )
-    return max(floor, decayed)
+    if schedule == "linear_to_floor":
+        floor = config.target_consistency_coefficient_floor
+        return floor + (initial - floor) * fraction
+    return initial * fraction
 
 
 def objective_values(
@@ -62,6 +95,7 @@ def objective_values(
     config: ExperimentConfig,
     *,
     critic_value_coefficient: float | None = None,
+    target_consistency_coefficient: float | None = None,
 ) -> ObjectiveValues:
     """Calculate the objective components with the notebook's signs."""
     reward = batch.rewards.flatten()
@@ -93,7 +127,12 @@ def objective_values(
 
     target_residual = reward + mask * config.gamma * q_target_next - q_current.detach()
     target_td = 0.5 * torch.mean(target_residual**2)
-    target_consistency = (config.target_consistency_coefficient / 2.0) * torch.mean(
+    lambda_coefficient = (
+        config.target_consistency_coefficient
+        if target_consistency_coefficient is None
+        else target_consistency_coefficient
+    )
+    target_consistency = (lambda_coefficient / 2.0) * torch.mean(
         (q_target_next - q_current_next.detach()) ** 2
     )
     target_value = config.target_value_coefficient * torch.mean(q_target_next)
@@ -162,11 +201,21 @@ class ThreeNetworkAlgorithm:
         """Run critic, target critic, then actor using one sampled minibatch."""
         metrics: dict[str, float] = {}
         if environment_step is None:
-            if self.config.critic_value_coefficient_schedule != "constant":
-                raise ValueError("environment_step is required for adaptive beta_c")
+            if (
+                self.config.critic_value_coefficient_schedule != "constant"
+                or self.config.target_consistency_coefficient_schedule != "constant"
+            ):
+                raise ValueError(
+                    "environment_step is required for adaptive beta_c or target consistency"
+                )
             beta_c = self.config.critic_value_coefficient
+            lambda_coefficient = self.config.target_consistency_coefficient
         else:
             beta_c = effective_critic_value_coefficient(self.config, environment_step)
+            lambda_coefficient = effective_target_consistency_coefficient(
+                self.config,
+                environment_step,
+            )
 
         # These outputs are intentionally all computed before either critic optimizer step.
         q_current = self.critic(batch.observations, batch.actions).flatten()
@@ -182,6 +231,7 @@ class ThreeNetworkAlgorithm:
             q_target_next,
             self.config,
             critic_value_coefficient=beta_c,
+            target_consistency_coefficient=lambda_coefficient,
         )
 
         if update_critic:
@@ -236,6 +286,7 @@ class ThreeNetworkAlgorithm:
 
         metrics.update(
             critic_value_coefficient_effective=float(beta_c),
+            target_consistency_coefficient_effective=float(lambda_coefficient),
             reward_mean=float(batch.rewards.detach().mean()),
             q_current_mean=float(q_current.detach().mean()),
             q_current_abs_mean=float(q_current.detach().abs().mean()),
