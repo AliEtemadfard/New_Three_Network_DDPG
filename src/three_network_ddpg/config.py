@@ -29,6 +29,9 @@ class ExperimentConfig:
     actor_update_frequency: int = 1
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
+    # Zero disables the first-order learning-rate-ratio diagnostic. A positive
+    # value evaluates the board inequality every N environment steps.
+    lr_ratio_diagnostic_frequency: int = 0
 
     # REMOVED CRITIC AGREEMENT TERM: retained only to load older configs; it is a no-op.
     critic_agreement_coefficient: float = 0.0
@@ -104,6 +107,8 @@ class ExperimentConfig:
                 raise ValueError(f"{name} must be positive")
         if self.warmup_steps < 0:
             raise ValueError("warmup_steps cannot be negative")
+        if self.lr_ratio_diagnostic_frequency < 0:
+            raise ValueError("lr_ratio_diagnostic_frequency cannot be negative")
         if self.replay_capacity < self.batch_size:
             raise ValueError("replay_capacity must be at least batch_size")
         if not 0.0 <= self.gamma <= 1.0:

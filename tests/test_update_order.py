@@ -48,8 +48,12 @@ def test_reference_update_order_and_actor_recomputation(
         "critic_forward",
         "target_forward",
     ]
-    # The Actor path is recomputed after both critic steps and now uses Q_t.
-    assert events[target_step + 1 : actor_step] == ["actor_forward", "target_forward"]
+    # The Actor path is recomputed after both critic steps and forms board residual D.
+    assert events[target_step + 1 : actor_step] == [
+        "actor_forward",
+        "target_forward",
+        "critic_forward",
+    ]
 
 
 def test_actor_objective_uses_next_observations(

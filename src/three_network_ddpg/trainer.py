@@ -568,11 +568,13 @@ class Trainer:
         saved_config.setdefault("target_consistency_coefficient_schedule", "constant")
         saved_config.setdefault("target_consistency_coefficient_floor", 0.0)
         saved_config.setdefault("target_consistency_decay_end_step", None)
+        saved_config.setdefault("lr_ratio_diagnostic_frequency", 0)
         allowed_changes = {
             "checkpoint_frequency",
             "device",
             "evaluation_frequency",
             "metrics_frequency",
+            "lr_ratio_diagnostic_frequency",
             "output_root",
             "progress_frequency",
             "resolved_device",

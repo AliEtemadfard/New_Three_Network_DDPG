@@ -125,7 +125,8 @@ def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> No
     old_fields = tuple(
         field
         for field in METRIC_FIELDS
-        if field
+        if not field.startswith("lr_stability_")
+        and field
         not in {
             "reward_mean",
             "target_consistency_coefficient_effective",
@@ -146,6 +147,7 @@ def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> No
     assert rows[0]["reward_mean"] == ""
     assert rows[0]["target_consistency_coefficient_effective"] == ""
     assert rows[0]["target_value_component"] == ""
+    assert rows[0]["lr_stability_inequality_value"] == ""
     assert rows[1]["reward_mean"] == "1.5"
 
 

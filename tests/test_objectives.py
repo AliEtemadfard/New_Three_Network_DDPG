@@ -8,6 +8,7 @@ import torch
 from three_network_ddpg.algorithm import (
     effective_critic_value_coefficient,
     effective_target_consistency_coefficient,
+    learning_rate_stability_diagnostics,
     objective_values,
 )
 from three_network_ddpg.config import ExperimentConfig
@@ -69,7 +70,7 @@ def test_squared_objective_reductions_are_batch_means(
     )
     zeros = torch.zeros(4)
     ones = torch.ones(4)
-    values = objective_values(batch, zeros, zeros, zeros, ones, config)
+    values = objective_values(batch, zeros, ones, zeros, ones, config)
     expected = 0.5 * torch.mean(
         (batch.rewards.flatten() + small_config.gamma * batch.bootstrap_mask.flatten() * ones) ** 2
     )
@@ -97,7 +98,11 @@ def test_objective_gradients_match_direct_semigradients(
     values = objective_values(batch, q_c, q_t, q_c_next, q_t_next, config)
 
     critic_gradient = torch.autograd.grad(values.critic_total, q_c, retain_graph=True)[0]
-    target_gradient = torch.autograd.grad(values.target_total, q_t_next)[0]
+    target_current_gradient, target_next_gradient = torch.autograd.grad(
+        values.target_total,
+        (q_t, q_t_next),
+        allow_unused=True,
+    )
 
     reward = batch.rewards.flatten()
     mask = batch.bootstrap_mask.flatten()
@@ -112,14 +117,15 @@ def test_objective_gradients_match_direct_semigradients(
         * q_c.detach()
         / (torch.sqrt(torch.tensor(batch_size)) * torch.sqrt(torch.sum(q_c.detach() ** 2)))
     )
-    expected_target_gradient = (
+    expected_target_next_gradient = (
         small_config.gamma * mask * residual
         + config.target_consistency_coefficient * (q_t_next.detach() - q_c_next.detach())
         + config.target_value_coefficient
     ) / batch_size
 
     torch.testing.assert_close(critic_gradient, expected_critic_gradient)
-    torch.testing.assert_close(target_gradient, expected_target_gradient)
+    assert target_current_gradient is None
+    torch.testing.assert_close(target_next_gradient, expected_target_next_gradient)
 
 
 def test_beta_component_reaches_only_target_next_values(
@@ -325,7 +331,7 @@ def test_objective_accepts_effective_target_consistency_coefficient(
     values = objective_values(
         batch,
         zeros,
-        zeros,
+        ones,
         zeros,
         ones,
         small_config,
@@ -333,6 +339,68 @@ def test_objective_accepts_effective_target_consistency_coefficient(
     )
 
     assert values.target_consistency.item() == pytest.approx(0.01)
+
+
+def test_learning_rate_stability_diagnostic_matches_scalar_board_inequality() -> None:
+    critic_parameter = torch.nn.Parameter(torch.tensor(2.0))
+    target_parameter = torch.nn.Parameter(torch.tensor(3.0))
+    actor_parameter = torch.nn.Parameter(torch.tensor(4.0))
+    lyapunov = (
+        0.5 * critic_parameter.square() + target_parameter.square() + 1.5 * actor_parameter.square()
+    )
+    critic_objective = 0.5 * critic_parameter.square()
+    target_objective = 0.5 * target_parameter.square()
+    actor_drive = 0.5 * actor_parameter.square()
+
+    diagnostic = learning_rate_stability_diagnostics(
+        lyapunov=lyapunov,
+        critic_objective=critic_objective,
+        target_objective=target_objective,
+        actor_drive=actor_drive,
+        critic_parameters=(critic_parameter,),
+        target_parameters=(target_parameter,),
+        actor_parameters=(actor_parameter,),
+        critic_learning_rate=0.2,
+        target_learning_rate=0.2,
+        actor_learning_rate=0.1,
+    )
+
+    assert diagnostic.critic_term == pytest.approx(4.0)
+    assert diagnostic.target_term == pytest.approx(18.0)
+    assert diagnostic.descent_term == pytest.approx(22.0)
+    assert diagnostic.actor_term == pytest.approx(48.0)
+    assert diagnostic.required_shared_alpha == pytest.approx(48.0 / 22.0)
+    assert diagnostic.required_shared_alpha_valid is True
+    assert diagnostic.critic_alpha == pytest.approx(2.0)
+    assert diagnostic.target_alpha == pytest.approx(2.0)
+    assert diagnostic.inequality_value == pytest.approx(4.0)
+    assert diagnostic.to_metrics()["lr_stability_condition_satisfied"] == 0.0
+
+
+def test_learning_rate_stability_diagnostic_detects_satisfied_condition() -> None:
+    critic_parameter = torch.nn.Parameter(torch.tensor(2.0))
+    target_parameter = torch.nn.Parameter(torch.tensor(3.0))
+    actor_parameter = torch.nn.Parameter(torch.tensor(4.0))
+    diagnostic = learning_rate_stability_diagnostics(
+        lyapunov=(
+            0.5 * critic_parameter.square()
+            + target_parameter.square()
+            + 1.5 * actor_parameter.square()
+        ),
+        critic_objective=0.5 * critic_parameter.square(),
+        target_objective=0.5 * target_parameter.square(),
+        actor_drive=0.5 * actor_parameter.square(),
+        critic_parameters=(critic_parameter,),
+        target_parameters=(target_parameter,),
+        actor_parameters=(actor_parameter,),
+        critic_learning_rate=0.3,
+        target_learning_rate=0.3,
+        actor_learning_rate=0.1,
+    )
+
+    assert diagnostic.inequality_value == pytest.approx(-18.0)
+    assert diagnostic.to_metrics()["lr_stability_margin"] == pytest.approx(18.0)
+    assert diagnostic.to_metrics()["lr_stability_condition_satisfied"] == 1.0
 
 
 def test_negative_beta_c_is_rejected() -> None:
@@ -397,3 +465,8 @@ def test_adaptive_beta_c_requires_training_after_warmup() -> None:
 def test_negative_beta_is_rejected() -> None:
     with pytest.raises(ValueError, match="beta"):
         ExperimentConfig.from_mapping({"target_value_coefficient": -0.01})
+
+
+def test_negative_lr_ratio_diagnostic_frequency_is_rejected() -> None:
+    with pytest.raises(ValueError, match="lr_ratio_diagnostic_frequency"):
+        ExperimentConfig.from_mapping({"lr_ratio_diagnostic_frequency": -1})

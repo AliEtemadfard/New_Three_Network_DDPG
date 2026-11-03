@@ -52,20 +52,32 @@ def test_actor_phase_freezes_target_critic_but_preserves_action_gradient(
     target_before = _parameters(algorithm.target_critic)
     target_optimizer_before = copy.deepcopy(algorithm.target_critic_optimizer.state_dict())
     target_outputs: list[torch.Tensor] = []
-    handle = algorithm.target_critic.register_forward_hook(
-        lambda _module, _inputs, output: target_outputs.append(output.detach().clone())
-    )
+    critic_outputs: list[torch.Tensor] = []
+    handles = [
+        algorithm.target_critic.register_forward_hook(
+            lambda _module, _inputs, output: target_outputs.append(output.detach().clone())
+        ),
+        algorithm.critic.register_forward_hook(
+            lambda _module, _inputs, output: critic_outputs.append(output.detach().clone())
+        ),
+    ]
     try:
         metrics = algorithm.update(
             batch, update_critic=False, update_target_critic=False, update_actor=True
         )
     finally:
-        handle.remove()
+        for handle in handles:
+            handle.remove()
 
     assert _changed(actor_before, algorithm.actor)
     assert metrics["actor_gradient_norm"] > 0
-    # The last Target-Critic forward is the recomputed Q_t(s', mu(s')) actor objective.
-    assert metrics["actor_loss"] == pytest.approx(float(-target_outputs[-1].mean()))
+    # The final Target-Critic and Critic forwards form the board residual D.
+    expected_residual = (
+        batch.rewards.flatten()
+        + batch.bootstrap_mask.flatten() * algorithm.config.gamma * target_outputs[-1].flatten()
+        - critic_outputs[-1].flatten()
+    )
+    assert metrics["actor_loss"] == pytest.approx(float(-expected_residual.mean()))
     assert not _changed(critic_before, algorithm.critic)
     assert not _changed(target_before, algorithm.target_critic)
     assert all(parameter.grad is None for parameter in algorithm.critic.parameters())

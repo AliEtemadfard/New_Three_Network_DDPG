@@ -26,6 +26,121 @@ class ObjectiveValues:
     target_total: torch.Tensor
 
 
+@dataclass(frozen=True)
+class LearningRateStabilityDiagnostics:
+    """First-order terms in the board condition A - alpha * B < 0."""
+
+    lyapunov: float
+    actor_term: float
+    critic_term: float
+    target_term: float
+    descent_term: float
+    required_shared_alpha: float
+    required_shared_alpha_valid: bool
+    critic_alpha: float
+    target_alpha: float
+    inequality_value: float
+
+    def to_metrics(self) -> dict[str, float]:
+        return {
+            "lr_stability_lyapunov": self.lyapunov,
+            "lr_stability_actor_term": self.actor_term,
+            "lr_stability_critic_term": self.critic_term,
+            "lr_stability_target_term": self.target_term,
+            "lr_stability_descent_term": self.descent_term,
+            "lr_stability_required_alpha": self.required_shared_alpha,
+            "lr_stability_required_alpha_valid": float(self.required_shared_alpha_valid),
+            "lr_stability_critic_alpha": self.critic_alpha,
+            "lr_stability_target_alpha": self.target_alpha,
+            "lr_stability_inequality_value": self.inequality_value,
+            "lr_stability_margin": -self.inequality_value,
+            "lr_stability_condition_satisfied": float(self.inequality_value < 0.0),
+        }
+
+
+def _gradient_dot(
+    left: tuple[torch.Tensor, ...],
+    right: tuple[torch.Tensor, ...],
+) -> torch.Tensor:
+    if len(left) != len(right):
+        raise ValueError("Gradient tuples must have the same length")
+    return sum(
+        (left_value.detach() * right_value.detach()).sum()
+        for left_value, right_value in zip(left, right, strict=True)
+    )
+
+
+def learning_rate_stability_diagnostics(
+    *,
+    lyapunov: torch.Tensor,
+    critic_objective: torch.Tensor,
+    target_objective: torch.Tensor,
+    actor_drive: torch.Tensor,
+    critic_parameters: tuple[nn.Parameter, ...],
+    target_parameters: tuple[nn.Parameter, ...],
+    actor_parameters: tuple[nn.Parameter, ...],
+    critic_learning_rate: float,
+    target_learning_rate: float,
+    actor_learning_rate: float,
+) -> LearningRateStabilityDiagnostics:
+    """Evaluate the board inequality using exact autograd directional products.
+
+    The function uses the raw gradient directions from the three objectives.
+    It therefore matches the board's first-order SGD analysis; Adam's moment
+    preconditioning is intentionally not folded into these terms.
+    """
+    all_parameters = critic_parameters + target_parameters + actor_parameters
+    lyapunov_gradients = torch.autograd.grad(
+        lyapunov,
+        all_parameters,
+        retain_graph=True,
+    )
+    critic_end = len(critic_parameters)
+    target_end = critic_end + len(target_parameters)
+    lyapunov_critic = lyapunov_gradients[:critic_end]
+    lyapunov_target = lyapunov_gradients[critic_end:target_end]
+    lyapunov_actor = lyapunov_gradients[target_end:]
+
+    critic_direction = torch.autograd.grad(
+        critic_objective,
+        critic_parameters,
+        retain_graph=True,
+    )
+    target_direction = torch.autograd.grad(
+        target_objective,
+        target_parameters,
+        retain_graph=True,
+    )
+    actor_direction = torch.autograd.grad(
+        actor_drive,
+        actor_parameters,
+        retain_graph=True,
+    )
+
+    critic_term = float(_gradient_dot(lyapunov_critic, critic_direction).cpu())
+    target_term = float(_gradient_dot(lyapunov_target, target_direction).cpu())
+    actor_term = float(_gradient_dot(lyapunov_actor, actor_direction).cpu())
+    descent_term = critic_term + target_term
+    critic_alpha = critic_learning_rate / actor_learning_rate
+    target_alpha = target_learning_rate / actor_learning_rate
+    inequality_value = actor_term - critic_alpha * critic_term - target_alpha * target_term
+
+    required_valid = descent_term > 0.0
+    required_alpha = max(0.0, actor_term / descent_term) if required_valid else -1.0
+    return LearningRateStabilityDiagnostics(
+        lyapunov=float(lyapunov.detach().cpu()),
+        actor_term=actor_term,
+        critic_term=critic_term,
+        target_term=target_term,
+        descent_term=descent_term,
+        required_shared_alpha=required_alpha,
+        required_shared_alpha_valid=required_valid,
+        critic_alpha=critic_alpha,
+        target_alpha=target_alpha,
+        inequality_value=inequality_value,
+    )
+
+
 def _effective_linear_coefficient(
     *,
     initial: float,
@@ -132,6 +247,8 @@ def objective_values(
         if target_consistency_coefficient is None
         else target_consistency_coefficient
     )
+    # Stability-control definition: align both critics where the Actor is
+    # queried, on next observations and current-policy actions.
     target_consistency = (lambda_coefficient / 2.0) * torch.mean(
         (q_target_next - q_current_next.detach()) ** 2
     )
@@ -189,6 +306,42 @@ class ThreeNetworkAlgorithm:
         if self.config.gradient_clipping is not None:
             torch.nn.utils.clip_grad_norm_(module.parameters(), self.config.gradient_clipping)
 
+    def _lr_stability_metrics(
+        self,
+        batch: ReplayBatch,
+        objectives: ObjectiveValues,
+        q_current: torch.Tensor,
+        q_target_current: torch.Tensor,
+    ) -> dict[str, float]:
+        """Calculate the board's local LR-ratio condition at pre-update parameters."""
+        actor_actions = self.actor(batch.next_observations)
+        q_current_next = self.critic(batch.next_observations, actor_actions).flatten()
+        q_target_next = self.target_critic(batch.next_observations, actor_actions).flatten()
+        reward = batch.rewards.flatten()
+        mask = batch.bootstrap_mask.flatten()
+
+        # D' = R + gamma q'_+ - q' and D'' = R + gamma q_+ - q.
+        residual_prime = reward + mask * self.config.gamma * q_target_next - q_target_current
+        residual_double_prime = reward + mask * self.config.gamma * q_current_next - q_current
+        lyapunov = 0.5 * torch.mean(residual_prime**2) + 0.5 * torch.mean(residual_double_prime**2)
+
+        # Board objective 3: ascend D^T 1, represented with a batch mean.
+        main_residual = reward + mask * self.config.gamma * q_target_next - q_current
+        actor_drive = main_residual.mean()
+        diagnostic = learning_rate_stability_diagnostics(
+            lyapunov=lyapunov,
+            critic_objective=objectives.critic_total,
+            target_objective=objectives.target_total,
+            actor_drive=actor_drive,
+            critic_parameters=tuple(self.critic.parameters()),
+            target_parameters=tuple(self.target_critic.parameters()),
+            actor_parameters=tuple(self.actor.parameters()),
+            critic_learning_rate=self.config.critic_learning_rate,
+            target_learning_rate=self.config.target_critic_learning_rate,
+            actor_learning_rate=self.config.actor_learning_rate,
+        )
+        return diagnostic.to_metrics()
+
     def update(
         self,
         batch: ReplayBatch,
@@ -234,6 +387,24 @@ class ThreeNetworkAlgorithm:
             target_consistency_coefficient=lambda_coefficient,
         )
 
+        diagnostic_frequency = self.config.lr_ratio_diagnostic_frequency
+        if (
+            diagnostic_frequency > 0
+            and environment_step is not None
+            and environment_step % diagnostic_frequency == 0
+            and update_critic
+            and update_target_critic
+            and update_actor
+        ):
+            metrics.update(
+                self._lr_stability_metrics(
+                    batch,
+                    objectives,
+                    q_current,
+                    q_target_current,
+                )
+            )
+
         if update_critic:
             self.critic_optimizer.zero_grad(set_to_none=True)
             objectives.critic_total.backward()
@@ -266,15 +437,23 @@ class ThreeNetworkAlgorithm:
         # Remove target-phase gradients before actor backpropagation.
         self.target_critic_optimizer.zero_grad(set_to_none=True)
         if update_actor:
-            # ALGORITHM CHANGE: the Actor now maximizes the independently trained
-            # Target Critic Q_t(s', mu(s')). Freeze Q_t parameters while retaining
-            # its action-input gradient so that the gradient still reaches the Actor.
+            # Board objective 3: maximize mean(D), where
+            # D = r + mask * gamma * Q_t(s', mu(s')) - Q_c(s, a).
+            # Freeze both critics while retaining the Target Critic's action-input
+            # gradient so that the gradient still reaches the Actor.
             _set_requires_grad(self.target_critic, False)
             try:
-                actor_loss = -self.target_critic(
+                actor_q_target_next = self.target_critic(
                     batch.next_observations,
                     self.actor(batch.next_observations),
-                ).mean()
+                ).flatten()
+                actor_q_current = self.critic(batch.observations, batch.actions).detach().flatten()
+                actor_residual = (
+                    batch.rewards.flatten()
+                    + batch.bootstrap_mask.flatten() * self.config.gamma * actor_q_target_next
+                    - actor_q_current
+                )
+                actor_loss = -actor_residual.mean()
                 self.actor_optimizer.zero_grad(set_to_none=True)
                 actor_loss.backward()
                 self._clip(self.actor)
