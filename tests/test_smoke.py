@@ -66,6 +66,15 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         target_consistency_coefficient_floor=0.02,
         target_consistency_decay_end_step=8,
         lr_ratio_diagnostic_frequency=2,
+        exploration_noise={
+            "type": "adaptive_parameter",
+            "initial_std": 0.01,
+            "desired_action_std_fraction": 0.1,
+            "adaptation_coefficient": 1.01,
+            "minimum_std": 1e-5,
+            "maximum_std": 0.5,
+            "observation_sample_size": 8,
+        },
         output_root=str(tmp_path / "outputs"),
         save_checkpoint=True,
     )
@@ -82,6 +91,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     payload = torch.load(checkpoint, map_location="cpu", weights_only=False)
     assert payload["environment_step"] == 8
     assert payload["replay_buffer_saved"] is False
+    assert payload["parameter_noise_state"] is not None
 
     preview_config = load_run_config(result.run_directory, device="cpu")
     preview_trainer = Trainer(preview_config).build()
@@ -105,6 +115,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         "q_output_comparison.png",
         "q_differences.png",
         "q_temporal_differences.png",
+        "exploration_noise.png",
     }
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
@@ -119,6 +130,8 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     assert rows[-1]["lr_stability_target_term"] != ""
     assert rows[-1]["lr_stability_inequality_value"] != ""
     assert rows[-1]["lr_stability_condition_satisfied"] in {"0.0", "1.0"}
+    assert rows[-1]["exploration_parameter_noise_std"] != ""
+    assert rows[-1]["exploration_action_distance_target"] == "0.1"
 
     assert trainer.algorithm is not None
     assert trainer.replay_buffer is not None

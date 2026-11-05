@@ -304,6 +304,114 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         target_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
         figure.suptitle("Reward-plus-next-minus-current Q diagnostics (no gamma or mask)")
         created.append(_finish(figure, figures_directory / "q_temporal_differences.png"))
+
+    noise_steps, parameter_stds = _series(rows, "exploration_parameter_noise_std")
+    if noise_steps:
+        figure, (scale_axis, distance_axis) = plt.subplots(
+            2,
+            1,
+            figsize=(9, 7),
+            sharex=True,
+        )
+        scale_axis.plot(
+            noise_steps,
+            parameter_stds,
+            color="tab:blue",
+            label="parameter perturbation std",
+        )
+        scale_axis.set_ylabel("Parameter std")
+        scale_axis.set_title("Adaptive parameter-noise scale")
+        scale_axis.grid(alpha=0.25)
+        scale_axis.legend()
+        scale_axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3), useOffset=False)
+
+        distance_steps, distances, targets = _paired_series(
+            rows,
+            "exploration_action_distance",
+            "exploration_action_distance_target",
+        )
+        if distance_steps:
+            distance_axis.plot(
+                distance_steps,
+                distances,
+                color="tab:orange",
+                label="measured normalized action distance",
+            )
+            distance_axis.plot(
+                distance_steps,
+                targets,
+                color="tab:green",
+                linestyle="--",
+                label="target action distance",
+            )
+        calibration_steps, calibration_distances = _series(
+            rows,
+            "exploration_calibration_action_distance",
+        )
+        if calibration_steps:
+            distance_axis.plot(
+                calibration_steps,
+                calibration_distances,
+                color="tab:purple",
+                alpha=0.8,
+                label="accepted pre-episode calibration distance",
+            )
+        distance_axis.set_xlabel("Environment step")
+        distance_axis.set_ylabel("RMS distance / action scale")
+        distance_axis.set_title("Behavior-versus-reference actor distance")
+        distance_axis.grid(alpha=0.25)
+        if distance_steps or calibration_steps:
+            distance_axis.legend()
+        created.append(_finish(figure, figures_directory / "exploration_noise.png"))
+
+    gaussian_steps, gaussian_stds = _series(rows, "exploration_gaussian_std_fraction")
+    if gaussian_steps:
+        figure, (scale_axis, behavior_axis) = plt.subplots(
+            2,
+            1,
+            figsize=(9, 7),
+            sharex=True,
+        )
+        scale_axis.plot(
+            gaussian_steps,
+            gaussian_stds,
+            color="tab:blue",
+            label="configured Gaussian std / action scale",
+        )
+        scale_axis.set_ylabel("Std fraction")
+        scale_axis.set_title("Scheduled Gaussian exploration scale")
+        scale_axis.grid(alpha=0.25)
+        scale_axis.legend()
+
+        distance_steps, distances = _series(
+            rows,
+            "exploration_gaussian_action_distance",
+        )
+        clip_steps, clip_fractions = _series(
+            rows,
+            "exploration_gaussian_clip_fraction",
+        )
+        if distance_steps:
+            behavior_axis.plot(
+                distance_steps,
+                distances,
+                color="tab:orange",
+                label="applied action RMS / action scale",
+            )
+        if clip_steps:
+            behavior_axis.plot(
+                clip_steps,
+                clip_fractions,
+                color="tab:red",
+                alpha=0.8,
+                label="clipped action fraction",
+            )
+        behavior_axis.set_xlabel("Environment step")
+        behavior_axis.set_ylabel("Fraction")
+        behavior_axis.set_title("Applied Gaussian exploration and action clipping")
+        behavior_axis.grid(alpha=0.25)
+        behavior_axis.legend()
+        created.append(_finish(figure, figures_directory / "gaussian_exploration_noise.png"))
     return created
 
 

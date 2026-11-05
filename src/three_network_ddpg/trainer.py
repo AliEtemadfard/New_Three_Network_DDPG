@@ -19,6 +19,7 @@ from .algorithm import ThreeNetworkAlgorithm
 from .config import ExperimentConfig
 from .environments import EnvironmentSpec, inspect_environment, make_environment
 from .evaluation import PolicyPreview, evaluate_policy, preview_policy_episode, summarize_returns
+from .exploration import AdaptiveParameterNoise
 from .metrics import MetricsWriter, all_finite, append_metric_row
 from .networks import Actor, Critic
 from .persistence import (
@@ -137,6 +138,8 @@ class Trainer:
         self.algorithm: ThreeNetworkAlgorithm | None = None
         self.replay_buffer: ReplayBuffer | None = None
         self._action_rng = np.random.default_rng(config.training_seed)
+        self._parameter_noise: AdaptiveParameterNoise | None = None
+        self._latest_gaussian_metrics: dict[str, float] = {}
 
     def build(self) -> Trainer:
         """Create environments' dimensions, networks, optimizers, and replay storage."""
@@ -153,6 +156,15 @@ class Trainer:
             env.close()
         self.environment_spec = spec
         self.algorithm = self._build_algorithm(spec)
+        if self.config.exploration_noise["type"] in {
+            "adaptive_parameter",
+            "gaussian_then_bounded_adaptive_parameter",
+        }:
+            self._parameter_noise = AdaptiveParameterNoise(
+                self.algorithm.actor,
+                self.config.exploration_noise,
+                seed=self.config.training_seed + 1_000_003,
+            )
         self.replay_buffer = ReplayBuffer(
             self.config.replay_capacity,
             spec.observation_dim,
@@ -188,17 +200,82 @@ class Trainer:
     def _select_action(self, observation: np.ndarray, collection_index: int) -> np.ndarray:
         spec, algorithm, _ = self._require_build()
         if collection_index < self._random_action_steps():
+            self._latest_gaussian_metrics = {}
             return self._action_rng.uniform(spec.action_low, spec.action_high).astype(np.float32)
+        noise_type = self.config.exploration_noise["type"]
+        if noise_type == "adaptive_parameter":
+            assert self._parameter_noise is not None
+            self._latest_gaussian_metrics = {}
+            return self._parameter_noise.select_action(observation)
+        if noise_type == "gaussian_then_bounded_adaptive_parameter":
+            assert self._parameter_noise is not None
+            if collection_index >= int(self.config.exploration_noise["switch_step"]):
+                self._latest_gaussian_metrics = {}
+                return self._parameter_noise.select_action(observation)
+            self._parameter_noise.observe(observation)
+            gaussian_std = float(
+                self.config.exploration_noise["gaussian_std_fraction_of_action_scale"]
+            )
+            return self._select_gaussian_action(observation, gaussian_std)
+        if noise_type == "scheduled_gaussian":
+            return self._select_gaussian_action(
+                observation,
+                self._scheduled_gaussian_std(collection_index),
+            )
+        return self._select_gaussian_action(
+            observation,
+            float(self.config.exploration_noise["std_fraction_of_action_scale"]),
+        )
+
+    def _scheduled_gaussian_std(self, collection_index: int) -> float:
+        schedule = self.config.exploration_noise["schedule"]
+        selected = float(schedule[0]["std_fraction_of_action_scale"])
+        for phase in schedule[1:]:
+            if collection_index < int(phase["start_step"]):
+                break
+            selected = float(phase["std_fraction_of_action_scale"])
+        return selected
+
+    def _select_gaussian_action(
+        self,
+        observation: np.ndarray,
+        std_fraction_of_action_scale: float,
+    ) -> np.ndarray:
+        spec, algorithm, _ = self._require_build()
         with torch.inference_mode():
             tensor = torch.as_tensor(
                 np.asarray(observation, dtype=np.float32).reshape(1, -1), device=self.device
             )
             action = algorithm.actor(tensor).squeeze(0).cpu().numpy()
-        noise_scale = float(self.config.exploration_noise["std_fraction_of_action_scale"]) * (
-            (spec.action_high - spec.action_low) / 2.0
-        )
-        action = action + self._action_rng.normal(0.0, noise_scale, size=spec.action_dim)
-        return np.clip(action, spec.action_low, spec.action_high).astype(np.float32)
+        action_scale = (spec.action_high - spec.action_low) / 2.0
+        noise_scale = std_fraction_of_action_scale * action_scale
+        raw_noise = self._action_rng.normal(0.0, noise_scale, size=spec.action_dim)
+        noisy_action = action + raw_noise
+        clipped_action = np.clip(noisy_action, spec.action_low, spec.action_high)
+        if self.config.exploration_noise["type"] == "scheduled_gaussian":
+            normalized_applied_noise = (clipped_action - action) / action_scale
+            self._latest_gaussian_metrics = {
+                "exploration_gaussian_std_fraction": std_fraction_of_action_scale,
+                "exploration_gaussian_action_distance": float(
+                    np.sqrt(np.mean(np.square(normalized_applied_noise)))
+                ),
+                "exploration_gaussian_clip_fraction": float(
+                    np.mean((noisy_action < spec.action_low) | (noisy_action > spec.action_high))
+                ),
+            }
+        else:
+            self._latest_gaussian_metrics = {}
+        return clipped_action.astype(np.float32)
+
+    def _end_exploration_episode(self) -> None:
+        if self._parameter_noise is not None:
+            self._parameter_noise.end_episode()
+
+    def _exploration_metrics(self) -> dict[str, float]:
+        metrics = dict(self._latest_gaussian_metrics)
+        if self._parameter_noise is not None:
+            metrics.update(self._parameter_noise.metrics())
+        return metrics
 
     def _random_action_steps(self) -> int:
         return self.config.warmup_steps
@@ -293,6 +370,8 @@ class Trainer:
         self._restore_rng_state(payload["rng_state"])
         self._action_rng.bit_generator.state = copy.deepcopy(payload["action_rng_state"])
         replay.load_rng_state(payload["replay_rng_state"])
+        if self._parameter_noise is not None and payload.get("parameter_noise_state") is not None:
+            self._parameter_noise.load_state_dict(payload["parameter_noise_state"])
 
         state = _RunState(
             environment_step=int(payload["environment_step"]),
@@ -386,6 +465,7 @@ class Trainer:
                         bool(terminated),
                         bool(truncated),
                     )
+                    state.latest.update(self._exploration_metrics())
 
                     collection_index = environment_step - 1
                     update_plan = self._update_plan(
@@ -449,6 +529,7 @@ class Trainer:
                         state.latest.pop("evaluation_return_std", None)
 
                     if terminated or truncated:
+                        self._end_exploration_episode()
                         observation, _ = env.reset()
                         observation = np.asarray(observation, dtype=np.float32).reshape(-1)
                         action = self._select_action(observation, environment_step)
@@ -531,6 +612,11 @@ class Trainer:
                 "resume_count": state.resume_count,
                 "rng_state": self._capture_rng_state(),
                 "action_rng_state": copy.deepcopy(self._action_rng.bit_generator.state),
+                "parameter_noise_state": (
+                    self._parameter_noise.state_dict()
+                    if self._parameter_noise is not None
+                    else None
+                ),
                 "replay_rng_state": replay.rng_state(),
                 "replay_buffer_saved": False,
             },
