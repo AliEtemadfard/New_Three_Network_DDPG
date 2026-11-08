@@ -1,6 +1,23 @@
 # New Three-Network DDPG
 
-A notebook-centered implementation of the optimized actor / critic / target-critic algorithm
+A notebook-centered implementation of a semi-gradient conservative
+actor / critic / target-critic algorithm.
+
+The Critic and Target Critic use independently sampled minibatches and fixed
+cross-bootstrap values during their respective updates:
+
+```text
+D  = r + gamma * mask * Q_target(s', actor(s')) - Q_critic(s, a)
+D' = r + gamma * mask * Q_critic(s', actor(s')) - Q_target(s, a)
+L_critic = 0.5 * mean(D^2)       # stop-gradient through Q_target next
+L_target = 0.5 * mean(D'^2)      # stop-gradient through Q_critic next
+```
+
+The Actor maximizes mean Q minus a weighted absolute disagreement penalty.
+All three networks use distinct initialization seeds. A third, independent diagnostic minibatch
+measures the whiteboard first-order decrease inequality, its Adam-step analogue,
+and the actual held-out objective change before and after an update. A configurable
+guard stops a run cleanly after repeated evaluations with excessive action saturation.
 
 ## Windows setup
 
@@ -14,8 +31,6 @@ jupyter lab
 ```
 
 Open `notebooks/main_experiment.ipynb` for the optimized three-network algorithm, or `notebooks/ddpg_experiment.ipynb` for the standard DDPG baseline. Select the **Python (new-three-network-ddpg)** kernel, edit the single `EXPERIMENT` cell, and run the notebook cells in order. Training starts only when you run the labeled training cell.
-
-For the updated three-person search without the Critic agreement term, open `notebooks/no_agreement_grid_search.ipynb`; each assigned cell runs the same eight learning-rate trials sequentially, and the final cells display and compare the saved figures.
 
 The standard baseline follows the [original DDPG paper](https://arxiv.org/abs/1509.02971) actor/critic and target-network equations and the [OpenAI Spinning Up PyTorch DDPG](https://spinningup.openai.com/en/latest/algorithms/ddpg.html) defaults and update schedule. Its implementation is isolated under `src/three_network_ddpg/standard_ddpg/`; environment, replay, evaluation, metrics, checkpoint, and comparison plotting infrastructure is shared.
 

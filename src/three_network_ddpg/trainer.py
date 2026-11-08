@@ -46,6 +46,7 @@ class _RunState:
     critic_updates: int = 0
     target_critic_updates: int = 0
     actor_updates: int = 0
+    actor_saturation_evaluation_streak: int = 0
     latest: dict[str, Any] = field(default_factory=dict)
     last_evaluation_returns: list[float] = field(default_factory=list)
     prior_runtime_seconds: float = 0.0
@@ -164,20 +165,30 @@ class Trainer:
         return self
 
     def _build_algorithm(self, spec: EnvironmentSpec) -> ThreeNetworkAlgorithm:
-        """Construct the optimized algorithm; subclasses may supply another algorithm."""
-        actor = Actor(
-            spec.observation_dim,
-            spec.action_low,
-            spec.action_high,
-            self.config.hidden_layers,
-        ).to(self.device)
-        critic = Critic(spec.observation_dim, spec.action_dim, self.config.hidden_layers).to(
-            self.device
-        )
-        target_critic = Critic(spec.observation_dim, spec.action_dim, self.config.hidden_layers).to(
-            self.device
-        )
-        target_critic.load_state_dict(critic.state_dict())
+        """Construct independently initialized Actor, Critic, and Target Critic."""
+        actor_seed, critic_seed, target_seed = self.config.network_initialization_seeds
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(actor_seed)
+            actor = Actor(
+                spec.observation_dim,
+                spec.action_low,
+                spec.action_high,
+                self.config.hidden_layers,
+            ).to(self.device)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(critic_seed)
+            critic = Critic(
+                spec.observation_dim,
+                spec.action_dim,
+                self.config.hidden_layers,
+            ).to(self.device)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(target_seed)
+            target_critic = Critic(
+                spec.observation_dim,
+                spec.action_dim,
+                self.config.hidden_layers,
+            ).to(self.device)
         return ThreeNetworkAlgorithm(actor, critic, target_critic, self.config)
 
     def _require_build(self) -> tuple[EnvironmentSpec, ThreeNetworkAlgorithm, ReplayBuffer]:
@@ -300,6 +311,9 @@ class Trainer:
             critic_updates=int(payload["critic_updates"]),
             target_critic_updates=int(payload["target_critic_updates"]),
             actor_updates=int(payload["actor_updates"]),
+            actor_saturation_evaluation_streak=int(
+                payload.get("actor_saturation_evaluation_streak", 0)
+            ),
             # Do not write pre-resume losses against new environment steps.
             latest={},
             last_evaluation_returns=list(payload.get("last_evaluation_returns", [])),
@@ -393,21 +407,52 @@ class Trainer:
                         environment_step,
                         len(replay),
                     )
+                    diagnostic_recorded = False
                     for due_critic, due_target, due_actor in update_plan:
                         state.update_step += 1
-                        update_metrics = algorithm.update(
-                            replay.sample(self.config.batch_size),
-                            environment_step=environment_step,
-                            update_critic=due_critic,
-                            update_target_critic=due_target,
-                            update_actor=due_actor,
-                        )
+                        if hasattr(self.config, "stability_diagnostic_frequency"):
+                            critic_batch = replay.sample(self.config.batch_size)
+                            target_batch = replay.sample(self.config.batch_size)
+                            diagnostic_due = (
+                                self.config.stability_diagnostic_frequency > 0
+                                and environment_step % self.config.stability_diagnostic_frequency
+                                == 0
+                                and due_critic
+                                and due_target
+                                and due_actor
+                            )
+                            update_metrics = algorithm.update(
+                                critic_batch,
+                                target_batch,
+                                diagnostic_batch=(
+                                    replay.sample(self.config.batch_size)
+                                    if diagnostic_due
+                                    else None
+                                ),
+                                update_critic=due_critic,
+                                update_target_critic=due_target,
+                                update_actor=due_actor,
+                            )
+                        else:
+                            update_metrics = algorithm.update(
+                                replay.sample(self.config.batch_size),
+                                environment_step=environment_step,
+                                update_critic=due_critic,
+                                update_target_critic=due_target,
+                                update_actor=due_actor,
+                            )
                         if due_critic:
                             state.critic_updates += 1
                         if due_target:
                             state.target_critic_updates += 1
                         if due_actor:
                             state.actor_updates += 1
+                        diagnostic_recorded = diagnostic_recorded or any(
+                            name.startswith("stability_") for name in update_metrics
+                        )
+                        for name in tuple(state.latest):
+                            if name.startswith("stability_"):
+                                state.latest.pop(name)
                         state.latest.update(update_metrics)
                         if not all_finite(update_metrics):
                             status = "non_finite"
@@ -423,20 +468,53 @@ class Trainer:
                         mean_return, std_return = summarize_returns(state.last_evaluation_returns)
                         state.latest["evaluation_return_mean"] = mean_return
                         state.latest["evaluation_return_std"] = std_return
+                        saturation = float(
+                            state.latest.get("actor_action_saturation_fraction", 0.0)
+                        )
+                        threshold = getattr(self.config, "actor_saturation_stop_threshold", None)
+                        if (
+                            threshold is not None
+                            and environment_step
+                            >= getattr(self.config, "actor_saturation_stop_minimum_step", 0)
+                            and saturation >= threshold
+                        ):
+                            state.actor_saturation_evaluation_streak += 1
+                        else:
+                            state.actor_saturation_evaluation_streak = 0
+                        state.latest["actor_saturation_evaluation_streak"] = float(
+                            state.actor_saturation_evaluation_streak
+                        )
+                        if (
+                            threshold is not None
+                            and state.actor_saturation_evaluation_streak
+                            >= getattr(self.config, "actor_saturation_stop_patience", 1)
+                        ):
+                            status = "actor_saturated"
+                            failure = (
+                                "Actor saturation early stop: "
+                                f"fraction={saturation:.3f} >= {threshold:.3f} for "
+                                f"{state.actor_saturation_evaluation_streak} evaluations"
+                            )
 
-                    should_refresh_figures = (
-                        environment_step in figure_refresh_steps
-                        and "q_current_mean" in state.latest
+                    should_refresh_figures = environment_step in figure_refresh_steps and (
+                        "q_current_mean" in state.latest or "critic_d_component" in state.latest
                     )
 
                     should_record = bool(state.latest) and (
                         environment_step % self.config.metrics_frequency == 0
                         or should_evaluate
                         or should_refresh_figures
+                        or diagnostic_recorded
                         or environment_step == self.config.total_environment_steps
                     )
                     if should_record:
-                        writer.append(self._metric_row_from_state(state, len(replay), "ok"))
+                        writer.append(
+                            self._metric_row_from_state(
+                                state,
+                                len(replay),
+                                "actor_saturated" if status == "actor_saturated" else "ok",
+                            )
+                        )
 
                     if should_refresh_figures:
                         generate_figures(metrics_path, run_directory / "figures")
@@ -447,6 +525,9 @@ class Trainer:
                         # Evaluation values belong only to the evaluation row and progress report.
                         state.latest.pop("evaluation_return_mean", None)
                         state.latest.pop("evaluation_return_std", None)
+
+                    if status == "actor_saturated":
+                        break
 
                     if terminated or truncated:
                         observation, _ = env.reset()
@@ -471,7 +552,8 @@ class Trainer:
                             state.prior_runtime_seconds + time.perf_counter() - session_start,
                         )
 
-            status = "complete"
+            if status == "running":
+                status = "complete"
         except BaseException as error:
             if status != "non_finite":
                 status = "interrupted" if isinstance(error, KeyboardInterrupt) else "failed"
@@ -525,6 +607,7 @@ class Trainer:
                 "critic_updates": state.critic_updates,
                 "target_critic_updates": state.target_critic_updates,
                 "actor_updates": state.actor_updates,
+                "actor_saturation_evaluation_streak": state.actor_saturation_evaluation_streak,
                 "latest": state.latest,
                 "last_evaluation_returns": state.last_evaluation_returns,
                 "runtime_seconds": runtime_seconds,
@@ -568,13 +651,13 @@ class Trainer:
         saved_config.setdefault("target_consistency_coefficient_schedule", "constant")
         saved_config.setdefault("target_consistency_coefficient_floor", 0.0)
         saved_config.setdefault("target_consistency_decay_end_step", None)
-        saved_config.setdefault("lr_ratio_diagnostic_frequency", 0)
+        saved_config.setdefault("stability_diagnostic_frequency", 0)
         allowed_changes = {
             "checkpoint_frequency",
             "device",
             "evaluation_frequency",
             "metrics_frequency",
-            "lr_ratio_diagnostic_frequency",
+            "stability_diagnostic_frequency",
             "output_root",
             "progress_frequency",
             "resolved_device",

@@ -32,21 +32,52 @@ def _make_run(
                     "environment_step": index * 100,
                     "evaluation_return_mean": evaluation_return,
                     "evaluation_return_std": 1.0,
-                    "reward_mean": 0.25,
-                    "q_current_mean": critic_q,
-                    "q_target_current_mean": target_q,
-                    "q_current_next_mean": critic_q + 1.0,
-                    "q_target_next_mean": target_q + 2.0,
+                    "critic_reward_mean": 0.25,
+                    "target_reward_mean": 0.35,
+                    "critic_q_critic_current_mean": critic_q,
+                    "critic_q_target_current_mean": target_q,
+                    "critic_q_critic_next_mean": critic_q + 1.0,
+                    "critic_q_target_next_mean": target_q + 2.0,
+                    "target_q_critic_current_mean": critic_q + 0.1,
+                    "target_q_target_current_mean": target_q + 0.1,
+                    "target_q_critic_next_mean": critic_q + 1.1,
+                    "target_q_target_next_mean": target_q + 2.1,
                     "actor_loss": -0.5,
+                    "actor_q_critic_mean": critic_q,
+                    "actor_q_target_mean": target_q,
+                    "actor_q_average_mean": 0.5 * (critic_q + target_q),
+                    "actor_q_gap_abs_mean": abs(critic_q - target_q),
                     "critic_loss": 0.25,
-                    "critic_td_component": 0.25,
+                    "target_critic_loss": 0.3,
+                    "critic_d_component": 0.1,
+                    "critic_d_prime_component": 0.15,
+                    "target_d_component": 0.12,
+                    "target_d_prime_component": 0.18,
+                    "critic_d_mean": 0.2,
+                    "critic_d_prime_mean": -0.1,
+                    "target_d_mean": 0.15,
+                    "target_d_prime_mean": -0.05,
+                    "critic_d_rms": 0.4,
+                    "critic_d_prime_rms": 0.5,
+                    "target_d_rms": 0.45,
+                    "target_d_prime_rms": 0.55,
+                    "critic_gradient_norm": 1.0,
+                    "target_critic_gradient_norm": 1.2,
+                    "actor_gradient_norm": 0.8,
+                    "stability_objective_before": 1.0,
+                    "stability_objective_after": 0.9,
+                    "stability_predicted_sgd_delta": -0.08,
+                    "stability_sgd_margin": 0.08,
+                    "stability_sgd_condition_satisfied": 1.0,
+                    "stability_predicted_adam_delta": -0.09,
+                    "stability_actual_delta": -0.1,
                     "status": "running",
                 }
             )
     return run
 
 
-def test_per_run_figures_include_overlaid_q_outputs(tmp_path: Path) -> None:
+def test_per_run_figures_include_new_objective_q_and_stability_plots(tmp_path: Path) -> None:
     run = _make_run(
         tmp_path,
         "ours-seed-1",
@@ -57,67 +88,49 @@ def test_per_run_figures_include_overlaid_q_outputs(tmp_path: Path) -> None:
 
     figures = generate_figures(run / "metrics.csv", run / "figures")
 
-    q_figure = run / "figures" / "q_output_comparison.png"
-    assert q_figure in figures
-    assert q_figure.stat().st_size > 0
-    difference_figure = run / "figures" / "q_differences.png"
-    temporal_figure = run / "figures" / "q_temporal_differences.png"
-    assert difference_figure in figures
-    assert temporal_figure in figures
-    assert difference_figure.stat().st_size > 0
-    assert temporal_figure.stat().st_size > 0
+    expected = {
+        "symmetric_objective_terms.png",
+        "symmetric_residuals.png",
+        "critic_batch_q_outputs.png",
+        "target_batch_q_outputs.png",
+        "actor_mean_q_objective.png",
+        "gradient_norms.png",
+        "stability_inequality.png",
+        "stability_actual_vs_predicted.png",
+        "stability_alignment_and_ratios.png",
+        "evaluation_return.png",
+    }
+    assert {path.name for path in figures} == expected
+    assert all(path.stat().st_size > 0 for path in figures)
 
 
-def test_q_diagnostic_series_match_the_requested_signed_formulas() -> None:
+def test_linear_combination_helper_uses_new_batch_specific_q_fields() -> None:
     rows = [
         {
             "environment_step": "100",
-            "reward_mean": "0.5",
-            "q_current_mean": "-2.5",
-            "q_target_current_mean": "1.25",
-            "q_current_next_mean": "-1.0",
-            "q_target_next_mean": "2.0",
+            "critic_reward_mean": "0.5",
+            "critic_q_critic_current_mean": "-2.5",
+            "critic_q_target_next_mean": "2.0",
         },
         {
             "environment_step": "200",
-            "reward_mean": "-1.0",
-            "q_current_mean": "3.0",
-            "q_target_current_mean": "4.5",
-            "q_current_next_mean": "5.0",
-            "q_target_next_mean": "8.0",
+            "critic_reward_mean": "-1.0",
+            "critic_q_critic_current_mean": "3.0",
+            "critic_q_target_next_mean": "8.0",
         },
     ]
 
-    steps, current_deltas = plotting._linear_combination_series(
-        rows,
-        (("q_target_current_mean", 1.0), ("q_current_mean", -1.0)),
-    )
-    _, next_deltas = plotting._linear_combination_series(
-        rows,
-        (("q_target_next_mean", 1.0), ("q_current_next_mean", -1.0)),
-    )
-    _, critic_deltas = plotting._linear_combination_series(
+    steps, residual_means = plotting._linear_combination_series(
         rows,
         (
-            ("reward_mean", 1.0),
-            ("q_current_next_mean", 1.0),
-            ("q_current_mean", -1.0),
-        ),
-    )
-    _, target_deltas = plotting._linear_combination_series(
-        rows,
-        (
-            ("reward_mean", 1.0),
-            ("q_target_next_mean", 1.0),
-            ("q_target_current_mean", -1.0),
+            ("critic_reward_mean", 1.0),
+            ("critic_q_target_next_mean", 1.0),
+            ("critic_q_critic_current_mean", -1.0),
         ),
     )
 
     assert steps == [100.0, 200.0]
-    assert current_deltas == [3.75, 1.5]
-    assert next_deltas == [3.0, 3.0]
-    assert critic_deltas == [2.0, 1.0]
-    assert target_deltas == [1.25, 2.5]
+    assert residual_means == [5.0, 4.0]
 
 
 def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> None:
@@ -125,30 +138,30 @@ def test_metrics_writer_adds_new_fields_to_an_existing_csv(tmp_path: Path) -> No
     old_fields = tuple(
         field
         for field in METRIC_FIELDS
-        if not field.startswith("lr_stability_")
+        if not field.startswith("stability_")
         and field
         not in {
-            "reward_mean",
-            "target_consistency_coefficient_effective",
-            "target_value_component",
+            "critic_reward_mean",
+            "target_reward_mean",
+            "actor_q_average_mean",
         }
     )
     with path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=old_fields)
         writer.writeheader()
-        writer.writerow({"environment_step": 100, "q_current_mean": 2.0})
+        writer.writerow({"environment_step": 100, "critic_loss": 2.0})
 
     with MetricsWriter(path, append=True) as writer:
-        writer.append({"environment_step": 200, "reward_mean": 1.5, "q_current_mean": 3.0})
+        writer.append({"environment_step": 200, "critic_reward_mean": 1.5, "critic_loss": 3.0})
 
     with path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
         assert tuple(rows[0]) == METRIC_FIELDS
-    assert rows[0]["reward_mean"] == ""
-    assert rows[0]["target_consistency_coefficient_effective"] == ""
-    assert rows[0]["target_value_component"] == ""
-    assert rows[0]["lr_stability_inequality_value"] == ""
-    assert rows[1]["reward_mean"] == "1.5"
+    assert rows[0]["critic_reward_mean"] == ""
+    assert rows[0]["target_reward_mean"] == ""
+    assert rows[0]["actor_q_average_mean"] == ""
+    assert rows[0]["stability_predicted_sgd_delta"] == ""
+    assert rows[1]["critic_reward_mean"] == "1.5"
 
 
 def test_comparison_aggregates_runs_by_algorithm_label(tmp_path: Path) -> None:

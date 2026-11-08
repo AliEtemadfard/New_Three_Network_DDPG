@@ -51,6 +51,6 @@ def algorithm(small_config: ExperimentConfig) -> ThreeNetworkAlgorithm:
     torch.manual_seed(7)
     actor = Actor(2, np.array([-1.0]), np.array([1.0]), small_config.hidden_layers)
     critic = Critic(2, 1, small_config.hidden_layers)
+    torch.manual_seed(11)
     target_critic = Critic(2, 1, small_config.hidden_layers)
-    target_critic.load_state_dict(critic.state_dict())
     return ThreeNetworkAlgorithm(actor, critic, target_critic, small_config)

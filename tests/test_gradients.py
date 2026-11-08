@@ -26,7 +26,13 @@ def test_critic_phase_changes_only_online_critic(
     actor_before = _parameters(algorithm.actor)
     critic_before = _parameters(algorithm.critic)
     target_before = _parameters(algorithm.target_critic)
-    algorithm.update(batch, update_critic=True, update_target_critic=False, update_actor=False)
+    algorithm.update(
+        batch,
+        batch,
+        update_critic=True,
+        update_target_critic=False,
+        update_actor=False,
+    )
     assert _changed(critic_before, algorithm.critic)
     assert not _changed(actor_before, algorithm.actor)
     assert not _changed(target_before, algorithm.target_critic)
@@ -38,7 +44,13 @@ def test_target_phase_changes_only_target_critic(
     actor_before = _parameters(algorithm.actor)
     critic_before = _parameters(algorithm.critic)
     target_before = _parameters(algorithm.target_critic)
-    algorithm.update(batch, update_critic=False, update_target_critic=True, update_actor=False)
+    algorithm.update(
+        batch,
+        batch,
+        update_critic=False,
+        update_target_critic=True,
+        update_actor=False,
+    )
     assert _changed(target_before, algorithm.target_critic)
     assert not _changed(actor_before, algorithm.actor)
     assert not _changed(critic_before, algorithm.critic)
@@ -63,7 +75,11 @@ def test_actor_phase_freezes_target_critic_but_preserves_action_gradient(
     ]
     try:
         metrics = algorithm.update(
-            batch, update_critic=False, update_target_critic=False, update_actor=True
+            batch,
+            batch,
+            update_critic=False,
+            update_target_critic=False,
+            update_actor=True,
         )
     finally:
         for handle in handles:
@@ -71,13 +87,12 @@ def test_actor_phase_freezes_target_critic_but_preserves_action_gradient(
 
     assert _changed(actor_before, algorithm.actor)
     assert metrics["actor_gradient_norm"] > 0
-    # The final Target-Critic and Critic forwards form the board residual D.
-    expected_residual = (
-        batch.rewards.flatten()
-        + batch.bootstrap_mask.flatten() * algorithm.config.gamma * target_outputs[-1].flatten()
-        - critic_outputs[-1].flatten()
+    critic_q = critic_outputs[-1].flatten()
+    target_q = target_outputs[-1].flatten()
+    expected_drive = 0.5 * (critic_q + target_q).mean() - (
+        algorithm.config.actor_disagreement_penalty * (critic_q - target_q).abs().mean()
     )
-    assert metrics["actor_loss"] == pytest.approx(float(-expected_residual.mean()))
+    assert metrics["actor_loss"] == pytest.approx(float(-expected_drive))
     assert not _changed(critic_before, algorithm.critic)
     assert not _changed(target_before, algorithm.target_critic)
     assert all(parameter.grad is None for parameter in algorithm.critic.parameters())

@@ -103,207 +103,424 @@ def _comparison_axis_labels(metric: str) -> tuple[str, str]:
     return title, f"{title} comparison"
 
 
+def _generate_standard_ddpg_figures(
+    rows: list[dict[str, str]], figures_directory: Path
+) -> list[Path]:
+    """Keep the conventional DDPG baseline plots separate from the new method."""
+    created: list[Path] = []
+
+    def plot_fields(
+        filename: str,
+        fields: tuple[tuple[str, str], ...],
+        ylabel: str,
+        title: str,
+        *,
+        zero: bool = False,
+    ) -> None:
+        figure, axis = plt.subplots(figsize=(10, 5))
+        for field, label in fields:
+            steps, values = _series(rows, field)
+            if values:
+                axis.plot(steps, values, label=label)
+        if zero:
+            axis.axhline(0.0, color="black", linewidth=1, alpha=0.45)
+        axis.set_xlabel("Environment step")
+        axis.set_ylabel(ylabel)
+        axis.set_title(title)
+        axis.grid(alpha=0.25)
+        axis.legend()
+        created.append(_finish(figure, figures_directory / filename))
+
+    plot_fields(
+        "objective_components.png",
+        (("critic_td_component", "Critic Bellman MSE"),),
+        "Component",
+        "Standard DDPG critic objective",
+    )
+    plot_fields(
+        "network_objectives.png",
+        (("critic_loss", "Critic loss"), ("actor_loss", "Actor loss")),
+        "Loss",
+        "Standard DDPG network objectives",
+        zero=True,
+    )
+    plot_fields(
+        "q_output_comparison.png",
+        (
+            ("q_current_mean", "Online Q current"),
+            ("q_target_current_mean", "Target Q current"),
+            ("q_current_next_mean", "Online Q next"),
+            ("q_target_next_mean", "Target Q next"),
+        ),
+        "Mean Q",
+        "Standard DDPG Q outputs",
+        zero=True,
+    )
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    steps, current_gap = _linear_combination_series(
+        rows, (("q_target_current_mean", 1.0), ("q_current_mean", -1.0))
+    )
+    axis.plot(steps, current_gap, label="Target minus online Q (current)")
+    steps, next_gap = _linear_combination_series(
+        rows, (("q_target_next_mean", 1.0), ("q_current_next_mean", -1.0))
+    )
+    axis.plot(steps, next_gap, label="Target minus online Q (next)")
+    axis.axhline(0.0, color="black", linewidth=1, alpha=0.45)
+    axis.set(xlabel="Environment step", ylabel="Signed Q gap", title="Standard DDPG Q gaps")
+    axis.grid(alpha=0.25)
+    axis.legend()
+    created.append(_finish(figure, figures_directory / "q_differences.png"))
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    steps, online_temporal = _linear_combination_series(
+        rows,
+        (("reward_mean", 1.0), ("q_current_next_mean", 1.0), ("q_current_mean", -1.0)),
+    )
+    axis.plot(steps, online_temporal, label="reward + online Q next - online Q current")
+    steps, target_temporal = _linear_combination_series(
+        rows,
+        (("reward_mean", 1.0), ("q_target_next_mean", 1.0), ("q_target_current_mean", -1.0)),
+    )
+    axis.plot(steps, target_temporal, label="reward + target Q next - target Q current")
+    axis.axhline(0.0, color="black", linewidth=1, alpha=0.45)
+    axis.set(
+        xlabel="Environment step",
+        ylabel="Signed diagnostic",
+        title="Standard DDPG temporal Q diagnostics",
+    )
+    axis.grid(alpha=0.25)
+    axis.legend()
+    created.append(_finish(figure, figures_directory / "q_temporal_differences.png"))
+
+    figure, axis = plt.subplots(figsize=(9, 5))
+    steps, means = _series(rows, "evaluation_return_mean")
+    _, deviations = _series(rows, "evaluation_return_std")
+    axis.plot(steps, means, marker="o", label="Mean deterministic return")
+    if len(deviations) == len(means):
+        axis.fill_between(
+            steps,
+            [mean - std for mean, std in zip(means, deviations, strict=True)],
+            [mean + std for mean, std in zip(means, deviations, strict=True)],
+            alpha=0.2,
+            label="+/- 1 population std",
+        )
+    axis.set(
+        xlabel="Environment step",
+        ylabel="Undiscounted episode return",
+        title="Deterministic evaluation return",
+    )
+    axis.grid(alpha=0.25)
+    axis.legend()
+    created.append(_finish(figure, figures_directory / "evaluation_return.png"))
+    return created
+
+
 def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> list[Path]:
-    """Create all required figures without rerunning training."""
+    """Plot the symmetric objectives, Q values, and held-out stability inequality."""
     rows = read_metrics(metrics_csv)
     if not rows:
         raise ValueError("metrics.csv contains no data rows")
     figures_directory = Path(figures_directory)
     figures_directory.mkdir(parents=True, exist_ok=True)
-    for obsolete_name in ("q_prime_plus_q.png", "q_prime_next_plus_q_next.png"):
-        (figures_directory / obsolete_name).unlink(missing_ok=True)
+    if _series(rows, "q_current_mean")[1] and not _series(rows, "critic_d_component")[1]:
+        return _generate_standard_ddpg_figures(rows, figures_directory)
+    for name in (
+        "objective_components.png",
+        "network_objectives.png",
+        "q_output_comparison.png",
+        "q_differences.png",
+        "q_temporal_differences.png",
+    ):
+        (figures_directory / name).unlink(missing_ok=True)
     created: list[Path] = []
 
-    component_candidates = (
-        ("critic_td_component", "Critic: TD component"),
-        # REMOVED CRITIC AGREEMENT TERM:
-        # ("critic_agreement_component", "Critic: agreement component"),
-        ("critic_value_component", "Critic: beta_c RMS-Q component"),
-        ("target_td_component", "Target critic: TD component"),
-        ("target_consistency_component", "Target critic: consistency component"),
-        ("target_value_component", "Target critic: beta value component"),
-    )
-    component_fields = [
-        (field, title) for field, title in component_candidates if _series(rows, field)[1]
-    ]
-    if not component_fields:
-        raise ValueError("No objective-component metrics are present")
-    figure, axes = plt.subplots(
-        len(component_fields),
-        1,
-        figsize=(9, max(4, 3 * len(component_fields))),
-        sharex=True,
-        squeeze=False,
-    )
-    for axis, (field, title) in zip(axes.flat, component_fields, strict=True):
-        steps, values = _series(rows, field)
-        axis.plot(steps, values, label=field.replace("_", " "))
-        axis.set_ylabel("Raw mean-reduced value")
+    def draw(
+        axis: plt.Axes,
+        fields: tuple[tuple[str, str], ...],
+        ylabel: str,
+        title: str,
+        *,
+        zero: bool = False,
+    ) -> bool:
+        plotted = False
+        for field, label in fields:
+            steps, values = _series(rows, field)
+            if values:
+                axis.plot(steps, values, label=label)
+                plotted = True
+        if zero:
+            axis.axhline(0.0, color="black", linewidth=1, alpha=0.45)
+        axis.set_ylabel(ylabel)
         axis.set_title(title)
         axis.grid(alpha=0.25)
-        axis.legend()
-        axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3), useOffset=False)
-    axes.flat[-1].set_xlabel("Environment step")
-    figure.suptitle("Objective components (independent raw scales)")
-    created.append(_finish(figure, figures_directory / "objective_components.png"))
+        if plotted:
+            axis.legend()
+            axis.ticklabel_format(axis="y", style="sci", scilimits=(-3, 3), useOffset=False)
+        return plotted
 
-    objective_candidates = (
-        ("actor_loss", "Actor objective"),
-        ("critic_loss", "Critic loss"),
-        ("target_critic_loss", "Target critic loss"),
+    figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+    draw(
+        axes[0],
+        (("critic_loss", "J on Critic batch"), ("target_critic_loss", "J on Target batch")),
+        "Objective",
+        "Shared objective on independent training batches",
     )
-    objective_fields = [
-        (field, title) for field, title in objective_candidates if _series(rows, field)[1]
-    ]
-    if not objective_fields:
-        raise ValueError("No network-objective metrics are present")
-    figure, axes = plt.subplots(
-        len(objective_fields),
-        1,
-        figsize=(9, max(4, 3 * len(objective_fields))),
-        sharex=True,
-        squeeze=False,
+    draw(
+        axes[1],
+        (
+            ("critic_d_component", "0.5 mean(D^2)"),
+            ("critic_d_prime_component", "0.5 mean(D-prime^2)"),
+        ),
+        "Component",
+        "Critic-batch terms",
     )
-    for axis, (field, title) in zip(axes.flat, objective_fields, strict=True):
-        steps, values = _series(rows, field)
-        axis.plot(steps, values, label=field.replace("_", " "))
-        axis.set_ylabel("Mean-reduced value")
-        axis.set_title(title)
-        axis.grid(alpha=0.25)
-        axis.legend()
-        axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-    axes.flat[-1].set_xlabel("Environment step")
-    figure.suptitle("Network objectives (independent raw scales)")
-    created.append(_finish(figure, figures_directory / "network_objectives.png"))
+    draw(
+        axes[2],
+        (
+            ("target_d_component", "0.5 mean(D^2)"),
+            ("target_d_prime_component", "0.5 mean(D-prime^2)"),
+        ),
+        "Component",
+        "Target-batch terms",
+    )
+    axes[-1].set_xlabel("Environment step")
+    created.append(_finish(figure, figures_directory / "symmetric_objective_terms.png"))
+
+    figure, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
+    draw(
+        axes[0, 0],
+        (("critic_d_mean", "D mean"), ("critic_d_prime_mean", "D-prime mean")),
+        "Signed residual",
+        "Critic batch: signed residuals",
+        zero=True,
+    )
+    draw(
+        axes[0, 1],
+        (("target_d_mean", "D mean"), ("target_d_prime_mean", "D-prime mean")),
+        "Signed residual",
+        "Target batch: signed residuals",
+        zero=True,
+    )
+    draw(
+        axes[1, 0],
+        (("critic_d_rms", "D RMS"), ("critic_d_prime_rms", "D-prime RMS")),
+        "RMS residual",
+        "Critic batch: residual magnitudes",
+    )
+    draw(
+        axes[1, 1],
+        (("target_d_rms", "D RMS"), ("target_d_prime_rms", "D-prime RMS")),
+        "RMS residual",
+        "Target batch: residual magnitudes",
+    )
+    axes[1, 0].set_xlabel("Environment step")
+    axes[1, 1].set_xlabel("Environment step")
+    created.append(_finish(figure, figures_directory / "symmetric_residuals.png"))
+
+    for prefix, label in (("critic", "Critic batch"), ("target", "Target batch")):
+        figure, axes = plt.subplots(2, 1, figsize=(10, 7), sharex=True)
+        draw(
+            axes[0],
+            (
+                (f"{prefix}_q_critic_current_mean", "Critic Q current"),
+                (f"{prefix}_q_target_current_mean", "Target Q current"),
+            ),
+            "Mean Q",
+            f"{label}: current-state outputs",
+            zero=True,
+        )
+        draw(
+            axes[1],
+            (
+                (f"{prefix}_q_critic_next_mean", "Critic Q next"),
+                (f"{prefix}_q_target_next_mean", "Target Q next"),
+            ),
+            "Mean Q",
+            f"{label}: next-state policy outputs",
+            zero=True,
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / f"{prefix}_batch_q_outputs.png"))
+
+    figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+    draw(
+        axes[0],
+        (
+            ("actor_q_critic_mean", "Critic Q"),
+            ("actor_q_target_mean", "Target Q"),
+            ("actor_q_average_mean", "Actor mean Q"),
+            ("actor_objective_drive", "Conservative Actor drive"),
+        ),
+        "Mean Q",
+        "Actor objective inputs",
+        zero=True,
+    )
+    draw(
+        axes[1],
+        (
+            ("actor_loss", "Actor loss"),
+            ("actor_q_gap_abs_mean", "Absolute Q gap"),
+            ("actor_disagreement_penalty", "Weighted disagreement penalty"),
+        ),
+        "Value",
+        "Actor loss and Q-network disagreement",
+        zero=True,
+    )
+    draw(
+        axes[2],
+        (
+            ("actor_action_abs_mean", "Mean absolute normalized action"),
+            ("actor_action_saturation_fraction", "Fraction |action| > 0.95"),
+            ("actor_action_dimension_std_min", "Minimum dimension std"),
+        ),
+        "Action statistic",
+        "Actor saturation and across-state variation",
+    )
+    axes[-1].set_xlabel("Environment step")
+    created.append(_finish(figure, figures_directory / "actor_mean_q_objective.png"))
+
+    figure, axis = plt.subplots(figsize=(10, 5))
+    draw(
+        axis,
+        (
+            ("critic_gradient_norm", "Critic"),
+            ("target_critic_gradient_norm", "Target Critic"),
+            ("actor_gradient_norm", "Actor"),
+        ),
+        "L2 gradient norm",
+        "Network gradient norms",
+    )
+    axis.set_xlabel("Environment step")
+    created.append(_finish(figure, figures_directory / "gradient_norms.png"))
+
+    if _series(rows, "stability_predicted_sgd_delta")[1]:
+        figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+        draw(
+            axes[0],
+            (
+                ("stability_critic_descent", "Critic descent"),
+                ("stability_target_descent", "Target descent"),
+                ("stability_actor_pressure", "Actor pressure"),
+            ),
+            "First-order term",
+            "Held-out board-inequality terms",
+            zero=True,
+        )
+        draw(
+            axes[1],
+            (
+                ("stability_predicted_sgd_delta", "Predicted delta J"),
+                ("stability_sgd_margin", "Margin"),
+            ),
+            "Delta J",
+            "Raw-gradient inequality",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (("stability_sgd_condition_satisfied", "Condition satisfied"),),
+            "0 or 1",
+            "Inequality indicator",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "stability_inequality.png"))
+
+        figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+        draw(
+            axes[0],
+            (
+                ("stability_objective_before", "J before"),
+                ("stability_objective_after", "J after"),
+            ),
+            "Held-out J",
+            "Diagnostic objective around the actual Adam update",
+        )
+        draw(
+            axes[1],
+            (
+                ("stability_predicted_sgd_delta", "Raw-SGD prediction"),
+                ("stability_predicted_adam_delta", "Adam first-order prediction"),
+                ("stability_actual_delta", "Measured delta J"),
+            ),
+            "Delta J",
+            "Predicted versus measured change",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (
+                ("stability_adam_critic_contribution", "Critic"),
+                ("stability_adam_target_contribution", "Target"),
+                ("stability_adam_actor_contribution", "Actor"),
+            ),
+            "Directional product",
+            "Actual Adam-step contributions",
+            zero=True,
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "stability_actual_vs_predicted.png"))
+
+        figure, axes = plt.subplots(4, 1, figsize=(10, 12), sharex=True)
+        draw(
+            axes[0],
+            (
+                ("stability_critic_alignment", "Critic"),
+                ("stability_target_alignment", "Target"),
+                ("stability_actor_alignment", "Actor"),
+            ),
+            "Gradient dot product",
+            "Training alignment with held-out objective",
+            zero=True,
+        )
+        draw(
+            axes[1],
+            (
+                ("stability_critic_cosine", "Critic"),
+                ("stability_target_cosine", "Target"),
+                ("stability_actor_cosine", "Actor"),
+            ),
+            "Cosine",
+            "Gradient-direction cosine similarity",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (
+                ("stability_critic_cosine_valid", "Critic cosine valid"),
+                ("stability_target_cosine_valid", "Target cosine valid"),
+                ("stability_actor_cosine_valid", "Actor cosine valid"),
+            ),
+            "0 or 1",
+            "Cosine validity (zero gradient makes cosine undefined)",
+        )
+        draw(
+            axes[3],
+            (
+                ("stability_required_shared_q_to_actor_ratio", "Required shared Q/Actor"),
+                ("stability_current_critic_to_actor_ratio", "Current Critic/Actor"),
+                ("stability_current_target_to_actor_ratio", "Current Target/Actor"),
+            ),
+            "Learning-rate ratio",
+            "Required and current learning-rate ratios",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "stability_alignment_and_ratios.png"))
 
     figure, axis = plt.subplots(figsize=(9, 5))
     steps, means = _series(rows, "evaluation_return_mean")
-    _, standard_deviations = _series(rows, "evaluation_return_std")
-    axis.plot(steps, means, marker="o", label="mean deterministic return")
-    if len(standard_deviations) == len(means):
-        lower = [mean - std for mean, std in zip(means, standard_deviations, strict=True)]
-        upper = [mean + std for mean, std in zip(means, standard_deviations, strict=True)]
-        axis.fill_between(steps, lower, upper, alpha=0.2, label="±1 population std")
+    _, deviations = _series(rows, "evaluation_return_std")
+    axis.plot(steps, means, marker="o", label="Mean deterministic return")
+    if len(deviations) == len(means):
+        lower = [mean - std for mean, std in zip(means, deviations, strict=True)]
+        upper = [mean + std for mean, std in zip(means, deviations, strict=True)]
+        axis.fill_between(steps, lower, upper, alpha=0.2, label="+/- 1 population std")
     axis.set_xlabel("Environment step")
     axis.set_ylabel("Undiscounted episode return")
-    axis.set_title("Deterministic evaluation return (not a convergence claim)")
+    axis.set_title("Deterministic evaluation return")
     axis.grid(alpha=0.25)
     axis.legend()
-    axis.ticklabel_format(axis="y", style="plain", useOffset=False)
     created.append(_finish(figure, figures_directory / "evaluation_return.png"))
-
-    steps, current_values, target_values = _paired_series(
-        rows, "q_current_mean", "q_target_current_mean"
-    )
-    if steps:
-        figure, (value_axis, gap_axis) = plt.subplots(
-            2,
-            1,
-            figsize=(9, 7),
-            sharex=True,
-            gridspec_kw={"height_ratios": (2, 1)},
-        )
-        value_axis.plot(steps, current_values, label="Critic Q(s, a)")
-        value_axis.plot(steps, target_values, label="Target critic Q(s, a)")
-        value_axis.set_ylabel("Minibatch mean Q")
-        value_axis.set_title("Critic and target-critic outputs on the same replay samples")
-        value_axis.grid(alpha=0.25)
-        value_axis.legend()
-        value_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-
-        gaps = [
-            abs(current - target)
-            for current, target in zip(current_values, target_values, strict=True)
-        ]
-        gap_axis.plot(steps, gaps, color="tab:red", label="Absolute mean-Q gap")
-        gap_axis.set_xlabel("Environment step")
-        gap_axis.set_ylabel("Absolute gap")
-        gap_axis.grid(alpha=0.25)
-        gap_axis.legend()
-        gap_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        created.append(_finish(figure, figures_directory / "q_output_comparison.png"))
-
-    current_delta_steps, current_deltas = _linear_combination_series(
-        rows,
-        (("q_target_current_mean", 1.0), ("q_current_mean", -1.0)),
-    )
-    next_delta_steps, next_deltas = _linear_combination_series(
-        rows,
-        (("q_target_next_mean", 1.0), ("q_current_next_mean", -1.0)),
-    )
-    if current_delta_steps and next_delta_steps:
-        figure, (current_axis, next_axis) = plt.subplots(2, 1, figsize=(9, 7), sharex=True)
-        current_axis.plot(
-            current_delta_steps,
-            current_deltas,
-            color="tab:purple",
-            label=r"$\Delta = Q'(s,a)-Q(s,a)$",
-        )
-        current_axis.set_ylabel("Mean Q difference")
-        current_axis.set_title("Current-step target-minus-online Q")
-        current_axis.grid(alpha=0.25)
-        current_axis.legend()
-        current_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-
-        next_axis.plot(
-            next_delta_steps,
-            next_deltas,
-            color="tab:brown",
-            label=r"$\Delta_{+}=Q'(s',\mu(s'))-Q(s',\mu(s'))$",
-        )
-        next_axis.set_xlabel("Environment step")
-        next_axis.set_ylabel("Mean Q difference")
-        next_axis.set_title("Next-step target-minus-online Q")
-        next_axis.grid(alpha=0.25)
-        next_axis.legend()
-        next_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        figure.suptitle("Target-minus-online Q diagnostics (raw; no absolute value)")
-        created.append(_finish(figure, figures_directory / "q_differences.png"))
-
-    critic_delta_steps, critic_deltas = _linear_combination_series(
-        rows,
-        (
-            ("reward_mean", 1.0),
-            ("q_current_next_mean", 1.0),
-            ("q_current_mean", -1.0),
-        ),
-    )
-    target_delta_steps, target_deltas = _linear_combination_series(
-        rows,
-        (
-            ("reward_mean", 1.0),
-            ("q_target_next_mean", 1.0),
-            ("q_target_current_mean", -1.0),
-        ),
-    )
-    if critic_delta_steps and target_delta_steps:
-        figure, (critic_axis, target_axis) = plt.subplots(2, 1, figsize=(9, 7), sharex=True)
-        critic_axis.plot(
-            critic_delta_steps,
-            critic_deltas,
-            color="tab:blue",
-            label=r"$\delta_c=r+Q(s',\mu(s'))-Q(s,a)$",
-        )
-        critic_axis.set_ylabel("Mean delta")
-        critic_axis.set_title("Online critic temporal difference")
-        critic_axis.grid(alpha=0.25)
-        critic_axis.legend()
-        critic_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-
-        target_axis.plot(
-            target_delta_steps,
-            target_deltas,
-            color="tab:orange",
-            label=r"$\delta_t=r+Q'(s',\mu(s'))-Q'(s,a)$",
-        )
-        target_axis.set_xlabel("Environment step")
-        target_axis.set_ylabel("Mean delta")
-        target_axis.set_title("Target critic temporal difference")
-        target_axis.grid(alpha=0.25)
-        target_axis.legend()
-        target_axis.ticklabel_format(axis="y", style="plain", useOffset=False)
-        figure.suptitle("Reward-plus-next-minus-current Q diagnostics (no gamma or mask)")
-        created.append(_finish(figure, figures_directory / "q_temporal_differences.png"))
     return created
 
 

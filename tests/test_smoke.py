@@ -59,13 +59,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         progress_frequency=2,
         checkpoint_frequency=2,
         max_episode_steps=3,
-        critic_value_coefficient=0.01,
-        critic_value_coefficient_schedule="linear_to_zero",
-        target_consistency_coefficient=0.1,
-        target_consistency_coefficient_schedule="linear_to_floor",
-        target_consistency_coefficient_floor=0.02,
-        target_consistency_decay_end_step=8,
-        lr_ratio_diagnostic_frequency=2,
+        stability_diagnostic_frequency=4,
         output_root=str(tmp_path / "outputs"),
         save_checkpoint=True,
     )
@@ -99,26 +93,38 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
         )
     )
     assert {path.name for path in result.figure_paths} == {
-        "objective_components.png",
-        "network_objectives.png",
+        "symmetric_objective_terms.png",
+        "symmetric_residuals.png",
+        "critic_batch_q_outputs.png",
+        "target_batch_q_outputs.png",
+        "actor_mean_q_objective.png",
+        "gradient_norms.png",
+        "stability_inequality.png",
+        "stability_actual_vs_predicted.png",
+        "stability_alignment_and_ratios.png",
         "evaluation_return.png",
-        "q_output_comparison.png",
-        "q_differences.png",
-        "q_temporal_differences.png",
     }
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
     assert rows
     assert rows[-1]["environment_step"] == "8"
     assert rows[-1]["evaluation_return_mean"] != ""
-    assert float(rows[-1]["critic_value_coefficient_effective"]) == 0.0
-    assert float(rows[-1]["target_consistency_coefficient_effective"]) == 0.02
-    assert rows[-1]["lr_stability_lyapunov"] != ""
-    assert rows[-1]["lr_stability_actor_term"] != ""
-    assert rows[-1]["lr_stability_critic_term"] != ""
-    assert rows[-1]["lr_stability_target_term"] != ""
-    assert rows[-1]["lr_stability_inequality_value"] != ""
-    assert rows[-1]["lr_stability_condition_satisfied"] in {"0.0", "1.0"}
+    assert rows[-1]["critic_d_component"] != ""
+    assert rows[-1]["critic_d_prime_component"] != ""
+    assert rows[-1]["target_d_component"] != ""
+    assert rows[-1]["target_d_prime_component"] != ""
+    assert rows[-1]["target_critic_loss"] != ""
+    assert rows[-1]["actor_q_average_mean"] != ""
+    assert rows[-1]["actor_action_abs_mean"] != ""
+    assert rows[-1]["actor_action_saturation_fraction"] != ""
+    assert rows[-1]["actor_action_dimension_std_min"] != ""
+    assert rows[-1]["stability_predicted_sgd_delta"] != ""
+    assert rows[-1]["stability_predicted_adam_delta"] != ""
+    assert rows[-1]["stability_actual_delta"] != ""
+    assert rows[-1]["stability_sgd_condition_satisfied"] in {"0.0", "1.0"}
+    assert rows[-1]["stability_actor_cosine_valid"] in {"0.0", "1.0"}
+    row_by_step = {row["environment_step"]: row for row in rows}
+    assert row_by_step["6"]["stability_actual_delta"] == ""
 
     assert trainer.algorithm is not None
     assert trainer.replay_buffer is not None
@@ -180,6 +186,34 @@ def test_resume_appends_metrics_and_reuses_only_last_checkpoint(
     progress = capsys.readouterr().out
     assert "step 10/10" in progress
     assert "ETA" in progress
+
+
+def test_saturation_guard_stops_cleanly(tmp_path, small_config: ExperimentConfig) -> None:
+    config = replace(
+        small_config,
+        experiment_name="saturation-guard-smoke",
+        total_environment_steps=20,
+        warmup_steps=2,
+        evaluation_frequency=4,
+        metrics_frequency=2,
+        checkpoint_frequency=2,
+        max_episode_steps=3,
+        actor_saturation_stop_threshold=0.9,
+        actor_saturation_stop_patience=1,
+        actor_saturation_stop_minimum_step=1,
+        output_root=str(tmp_path / "outputs"),
+    )
+    trainer = Trainer(config).build()
+    assert trainer.algorithm is not None
+    with torch.no_grad():
+        trainer.algorithm.actor.network[-1].weight.zero_()
+        trainer.algorithm.actor.network[-1].bias.fill_(20.0)
+
+    result = trainer.train(show_progress=False)
+
+    assert result.summary["status"] == "actor_saturated"
+    assert result.summary["environment_steps"] == 4
+    assert "Actor saturation early stop" in result.summary["failure"]
 
 
 def test_main_notebook_executes_through_evaluation_with_tiny_config(tmp_path) -> None:

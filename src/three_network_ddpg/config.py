@@ -23,15 +23,22 @@ class ExperimentConfig:
     replay_capacity: int = 1_000_000
     gamma: float = 0.99
 
+    algorithm_variant: str = "symmetric_semi_gradient_conservative_actor_v2"
+    network_initialization_seeds: tuple[int, int, int] = (1_001, 2_001, 3_001)
+
     actor_learning_rate: float = 1e-6
     critic_learning_rate: float = 4e-5
     target_critic_learning_rate: float = 4e-5
     actor_update_frequency: int = 1
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
-    # Zero disables the first-order learning-rate-ratio diagnostic. A positive
+    actor_disagreement_penalty: float = 0.5
+    # Zero disables the held-out first-order stability diagnostic. A positive
     # value evaluates the board inequality every N environment steps.
-    lr_ratio_diagnostic_frequency: int = 0
+    stability_diagnostic_frequency: int = 0
+    actor_saturation_stop_threshold: float | None = 0.9
+    actor_saturation_stop_patience: int = 3
+    actor_saturation_stop_minimum_step: int = 40_000
 
     # REMOVED CRITIC AGREEMENT TERM: retained only to load older configs; it is a no-op.
     critic_agreement_coefficient: float = 0.0
@@ -39,7 +46,7 @@ class ExperimentConfig:
     critic_value_coefficient_schedule: str = "constant"
     critic_value_coefficient_floor: float = 0.0
     critic_value_decay_end_step: int | None = None
-    target_consistency_coefficient: float = 0.1  # notebook lambda_
+    target_consistency_coefficient: float = 0.0  # legacy no-op
     target_consistency_coefficient_schedule: str = "constant"
     target_consistency_coefficient_floor: float = 0.0
     target_consistency_decay_end_step: int | None = None
@@ -79,7 +86,12 @@ class ExperimentConfig:
     def from_mapping(cls, values: dict[str, Any]) -> ExperimentConfig:
         """Build a validated config from the notebook's editable dictionary."""
         normalized = dict(values)
-        for key in ("evaluation_seeds", "hidden_layers", "adam_betas"):
+        for key in (
+            "evaluation_seeds",
+            "hidden_layers",
+            "adam_betas",
+            "network_initialization_seeds",
+        ):
             if key in normalized:
                 normalized[key] = tuple(normalized[key])
         config = cls(**normalized)
@@ -101,14 +113,34 @@ class ExperimentConfig:
             "metrics_frequency": self.metrics_frequency,
             "progress_frequency": self.progress_frequency,
             "checkpoint_frequency": self.checkpoint_frequency,
+            "actor_saturation_stop_patience": self.actor_saturation_stop_patience,
+            "actor_saturation_stop_minimum_step": self.actor_saturation_stop_minimum_step,
         }
         for name, value in positive_ints.items():
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
         if self.warmup_steps < 0:
             raise ValueError("warmup_steps cannot be negative")
-        if self.lr_ratio_diagnostic_frequency < 0:
-            raise ValueError("lr_ratio_diagnostic_frequency cannot be negative")
+        if self.stability_diagnostic_frequency < 0:
+            raise ValueError("stability_diagnostic_frequency cannot be negative")
+        if self.algorithm_variant != "symmetric_semi_gradient_conservative_actor_v2":
+            raise ValueError(
+                "algorithm_variant must be 'symmetric_semi_gradient_conservative_actor_v2'"
+            )
+        if self.actor_disagreement_penalty < 0.0:
+            raise ValueError("actor_disagreement_penalty cannot be negative")
+        if (
+            self.actor_saturation_stop_threshold is not None
+            and not 0.0 < (self.actor_saturation_stop_threshold) <= 1.0
+        ):
+            raise ValueError("actor_saturation_stop_threshold must be in (0, 1] or None")
+        initialization_seeds = self.network_initialization_seeds
+        if len(initialization_seeds) != 3:
+            raise ValueError("network_initialization_seeds must contain exactly three seeds")
+        if any(seed < 0 for seed in initialization_seeds):
+            raise ValueError("network initialization seeds cannot be negative")
+        if len(set(initialization_seeds)) != 3:
+            raise ValueError("Actor, Critic, and Target Critic initialization seeds must differ")
         if self.replay_capacity < self.batch_size:
             raise ValueError("replay_capacity must be at least batch_size")
         if not 0.0 <= self.gamma <= 1.0:
@@ -243,6 +275,7 @@ class ExperimentConfig:
         result["evaluation_seeds"] = list(self.evaluation_seeds)
         result["hidden_layers"] = list(self.hidden_layers)
         result["adam_betas"] = list(self.adam_betas)
+        result["network_initialization_seeds"] = list(self.network_initialization_seeds)
         result["resolved_device"] = str(self.resolved_device())
         result["output_root"] = str(Path(self.output_root))
         return result
