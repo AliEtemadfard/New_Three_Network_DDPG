@@ -1,0 +1,40 @@
+{
+  "actor_updates": 475000,
+  "critic_updates": 475000,
+  "environment_steps": 500000,
+  "failure": null,
+  "final_evaluation_return_mean": 3085.533697772198,
+  "final_evaluation_return_std": 1143.511089707933,
+  "final_evaluation_returns": [
+    3439.7462450707917,
+    3530.1113015296305,
+    3220.2604260797034,
+    3525.603213041042,
+    3462.021511318969,
+    3501.591606641408,
+    3456.8954045700457,
+    3548.4838206391196,
+    3505.3164573955473,
+    -334.6930085642741
+  ],
+  "replay_buffer_restored": false,
+  "resume_count": 0,
+  "resumed_from": null,
+  "runtime_seconds": 15138.514884100001,
+  "software": {
+    "gymnasium": "1.1.1",
+    "numpy": "2.2.6",
+    "platform": "Windows-10-10.0.26200-SP0",
+    "python": "3.11.15 | packaged by conda-forge | (main, Jun 11 2026, 03:27:10) [MSC v.1944 64 bit (AMD64)]",
+    "torch": "2.7.1+cu118"
+  },
+  "status": "complete",
+  "target_critic_updates": 475000,
+  "update_steps": 475000,
+  "source_run_id": "20261109T094114304419Z_seed-1",
+  "algorithm_variant": "symmetric_semi_gradient_stochastic_actor_v1",
+  "observed_best_evaluation_return_mean": 3762.869231571979,
+  "observed_best_evaluation_step": 480000,
+  "last_10_evaluation_return_mean": 3542.9018155828817,
+  "evidence_scope": "One training seed; deterministic evaluation on ten reset seeds. Grid candidates are untested."
+}

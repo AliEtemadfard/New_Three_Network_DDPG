@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,25 @@ class ExperimentConfig:
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
     actor_disagreement_penalty: float = 0.5
+    # Case B: state-dependent Gaussian before tanh, with no entropy bonus.
+    actor_initial_std: float = 0.1
+    actor_log_std_min: float = -5.0
+    actor_log_std_max: float = 2.0
+    actor_sampling_seed: int = 5_001
+    save_best_checkpoint: bool = False
+    compact_training_metrics: bool = False
+    intermediate_figures: bool = True
+    # Shared RMS-Q regularizer for the explicit conservative/minimum-Q variant.
+    q_regularizer_coefficient: float = 0.0
+    q_regularizer_schedule: str = "constant"
+    q_regularizer_floor: float = 0.0
+    q_regularizer_decay_end_step: int | None = None
+    # Discrete entropy over uniformly sampled, bounded candidate actions.
+    critic_q_entropy_coefficient: float = 0.0
+    target_q_entropy_coefficient: float = 0.0
+    q_entropy_temperature: float = 1.0
+    q_entropy_num_actions: int = 16
+    q_entropy_seed: int = 4_001
     # Zero disables the held-out first-order stability diagnostic. A positive
     # value evaluates the board inequality every N environment steps.
     stability_diagnostic_frequency: int = 0
@@ -123,12 +143,75 @@ class ExperimentConfig:
             raise ValueError("warmup_steps cannot be negative")
         if self.stability_diagnostic_frequency < 0:
             raise ValueError("stability_diagnostic_frequency cannot be negative")
-        if self.algorithm_variant != "symmetric_semi_gradient_conservative_actor_v2":
+        if self.algorithm_variant not in {
+            "symmetric_semi_gradient_conservative_actor_v2",
+            "symmetric_semi_gradient_stochastic_actor_v1",
+        }:
             raise ValueError(
-                "algorithm_variant must be 'symmetric_semi_gradient_conservative_actor_v2'"
+                "algorithm_variant must identify the conservative baseline, or stochastic Actor B"
             )
-        if self.actor_disagreement_penalty < 0.0:
-            raise ValueError("actor_disagreement_penalty cannot be negative")
+        if not all(
+            math.isfinite(value)
+            for value in (self.actor_initial_std, self.actor_log_std_min, self.actor_log_std_max)
+        ):
+            raise ValueError("Actor standard deviation parameters must be finite")
+        if self.actor_initial_std <= 0 or not (
+            self.actor_log_std_min < self.actor_log_std_max
+            and self.actor_log_std_min <= math.log(self.actor_initial_std) <= self.actor_log_std_max
+        ):
+            raise ValueError("Actor initial std must be positive and inside the log-std bounds")
+        if (
+            type(self.actor_sampling_seed) is not int
+            or not 0 <= self.actor_sampling_seed < 2**63 - 2
+        ):
+            raise ValueError("actor_sampling_seed must be an integer in [0, 2**63 - 2)")
+        if self.algorithm_variant in {
+            "symmetric_semi_gradient_stochastic_actor_v1",
+        }:
+            if self.actor_disagreement_penalty != 0.5:
+                raise ValueError(
+                    "Stochastic cases require the minimum-Q Actor objective (penalty=0.5)"
+                )
+            if any(
+                (
+                    self.q_regularizer_coefficient,
+                    self.critic_q_entropy_coefficient,
+                    self.target_q_entropy_coefficient,
+                    self.critic_value_coefficient,
+                    self.target_value_coefficient,
+                    self.critic_agreement_coefficient,
+                    self.target_consistency_coefficient,
+                )
+            ):
+                raise ValueError("Stochastic cases disable RMS-Q and candidate-action Q entropy")
+            if float(self.exploration_noise.get("std_fraction_of_action_scale", -1)) != 0.0:
+                raise ValueError(
+                    "Stochastic cases use policy sampling without external action noise"
+                )
+        if type(self.save_best_checkpoint) is not bool:
+            raise ValueError("save_best_checkpoint must be boolean")
+        for name in ("compact_training_metrics", "intermediate_figures"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if self.q_regularizer_coefficient != 0 or self.q_regularizer_floor != 0:
+            raise ValueError("This publication supports unregularized B only")
+        for name in ("critic_q_entropy_coefficient", "target_q_entropy_coefficient"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0.0:
+                raise ValueError(f"{name} must be finite and non-negative")
+        if self.critic_q_entropy_coefficient > 0.0 or self.target_q_entropy_coefficient > 0.0:
+            raise ValueError("Candidate-action Q entropy is unsupported")
+        if not math.isfinite(self.q_entropy_temperature) or self.q_entropy_temperature <= 0.0:
+            raise ValueError("q_entropy_temperature must be finite and positive")
+        if type(self.q_entropy_num_actions) is not int or self.q_entropy_num_actions < 2:
+            raise ValueError("q_entropy_num_actions must be an integer of at least two")
+        if type(self.q_entropy_seed) is not int or not 0 <= self.q_entropy_seed < 2**63:
+            raise ValueError("q_entropy_seed must be an integer in [0, 2**63)")
+        if (
+            not math.isfinite(self.actor_disagreement_penalty)
+            or self.actor_disagreement_penalty < 0
+        ):
+            raise ValueError("actor_disagreement_penalty must be finite and non-negative")
         if (
             self.actor_saturation_stop_threshold is not None
             and not 0.0 < (self.actor_saturation_stop_threshold) <= 1.0

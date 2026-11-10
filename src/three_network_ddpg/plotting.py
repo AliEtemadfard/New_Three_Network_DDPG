@@ -380,6 +380,44 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     axes[-1].set_xlabel("Environment step")
     created.append(_finish(figure, figures_directory / "actor_mean_q_objective.png"))
 
+    if _series(rows, "actor_policy_std_mean")[1]:
+        figure, axes = plt.subplots(4, 1, figsize=(10, 12), sharex=True)
+        draw(
+            axes[0],
+            (
+                ("actor_policy_std_mean", "Mean std"),
+                ("actor_policy_std_min", "Minimum std"),
+                ("actor_policy_std_max", "Maximum std"),
+            ),
+            "Pre-tanh std",
+            "Learned state-dependent exploration",
+        )
+        draw(
+            axes[1],
+            (("actor_policy_entropy_mc", "Sample estimate of -log pi"),),
+            "Nats (action units)",
+            "Squashed-policy entropy (differential entropy can be negative)",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (
+                ("actor_action_saturation_fraction", "Deterministic tanh(mean)"),
+                ("actor_sample_saturation_fraction", "Sampled policy action"),
+                ("actor_mean_tanh_slope", "Mean tanh derivative"),
+            ),
+            "Fraction / slope",
+            "Mean-policy and sampled-action saturation",
+        )
+        draw(
+            axes[3],
+            (("actor_mean_abs_logit", "Mean absolute pre-tanh mean"),),
+            "Absolute logit",
+            "Mean-head saturation pressure",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "stochastic_actor_exploration.png"))
+
     figure, axis = plt.subplots(figsize=(10, 5))
     draw(
         axis,

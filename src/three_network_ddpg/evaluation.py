@@ -9,7 +9,7 @@ import torch
 
 from .config import ExperimentConfig
 from .environments import make_environment
-from .networks import Actor
+from .networks import Actor, SquashedGaussianActor
 
 
 @dataclass(frozen=True)
@@ -29,9 +29,15 @@ def evaluate_policy(
     config: ExperimentConfig,
     *,
     seeds: tuple[int, ...] | None = None,
+    stochastic: bool = False,
+    sampling_seed: int = 6_001,
 ) -> list[float]:
     """Return one undiscounted episode return per explicit seed."""
     evaluation_seeds = config.evaluation_seeds if seeds is None else seeds
+    if stochastic and not isinstance(actor, SquashedGaussianActor):
+        raise ValueError("Stochastic evaluation requires a SquashedGaussianActor")
+    # Local RNG: evaluation cannot advance training/collection/diagnostic streams.
+    generator = torch.Generator(device="cpu").manual_seed(sampling_seed)
     was_training = actor.training
     actor.eval()
     returns: list[float] = []
@@ -48,7 +54,17 @@ def evaluate_policy(
                             np.asarray(observation, dtype=np.float32).reshape(1, -1),
                             device=actor.action_scale.device,
                         )
-                        action = actor(observation_tensor).squeeze(0).cpu().numpy()
+                        if stochastic:
+                            noise = torch.randn(
+                                (1, actor.action_scale.numel()),
+                                generator=generator,
+                                dtype=observation_tensor.dtype,
+                            ).to(observation_tensor.device)
+                            action = (
+                                actor.rsample(observation_tensor, noise)[0].squeeze(0).cpu().numpy()
+                            )
+                        else:
+                            action = actor(observation_tensor).squeeze(0).cpu().numpy()
                         observation, reward, terminated, truncated, _ = env.step(action)
                         episode_return += float(reward)
                         finished = bool(terminated or truncated)

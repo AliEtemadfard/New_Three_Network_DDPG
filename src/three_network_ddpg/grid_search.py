@@ -64,11 +64,24 @@ class GridSearchResult:
     skipped_trials: int
 
 
+DESIGN_FIELDS = (
+    "algorithm_variant",
+    "actor_initial_std",
+    "actor_log_std_min",
+    "actor_log_std_max",
+    "actor_disagreement_penalty",
+    "q_regularizer_coefficient",
+    "q_regularizer_schedule",
+    "q_regularizer_floor",
+    "q_regularizer_decay_end_step",
+)
+
 TRIAL_FIELDS = (
     "trial_id",
     "combo_id",
     "training_seed",
     "status",
+    *DESIGN_FIELDS,
     "environment_steps",
     "score_last_k",
     "final_evaluation_return",
@@ -93,6 +106,7 @@ LEADERBOARD_FIELDS = (
     "rank",
     "combo_id",
     "status",
+    *DESIGN_FIELDS,
     "complete_seeds",
     "planned_seeds",
     "score_mean",
@@ -408,12 +422,20 @@ def _float_or_none(value: Any) -> float | None:
 
 def _evaluation_metrics(metrics_path: Path, last_k: int) -> dict[str, float | None]:
     evaluations: list[tuple[int, float]] = []
+    config_path = metrics_path.with_name("config.json")
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    frequency = config.get("evaluation_frequency")
+    total_steps = config.get("total_environment_steps")
     if metrics_path.is_file():
         with metrics_path.open(newline="", encoding="utf-8") as file:
             for row in csv.DictReader(file):
                 value = _float_or_none(row.get("evaluation_return_mean"))
                 step = _float_or_none(row.get("environment_step"))
                 if value is not None and step is not None:
+                    # Training rows carry the last evaluation forward. Count only
+                    # scheduled/final evaluations, not repeated stale values.
+                    if frequency and int(step) % int(frequency) != 0 and int(step) != total_steps:
+                        continue
                     evaluations.append((int(step), value))
     if not evaluations:
         return {"score_last_k": None, "final_evaluation_return": None, "evaluation_auc": None}
@@ -455,6 +477,7 @@ def _trial_rows(plan: GridSearchPlan, last_k: int) -> list[dict[str, Any]]:
                 "combo_id": trial.combo_id,
                 "training_seed": config.training_seed,
                 "status": summary.get("status", "pending"),
+                **{field: getattr(config, field) for field in DESIGN_FIELDS},
                 "environment_steps": summary.get("environment_steps", 0),
                 **metrics,
                 "runtime_seconds": summary.get("runtime_seconds"),
@@ -512,6 +535,7 @@ def _leaderboard_rows(
                 "rank": "",
                 "combo_id": combo_id,
                 "status": "complete" if eligible else f"{len(complete)}/{len(rows)} complete",
+                **{field: first[field] for field in DESIGN_FIELDS},
                 "complete_seeds": len(complete),
                 "planned_seeds": len(rows),
                 "score_mean": _mean(scores),
@@ -577,8 +601,20 @@ def run_grid_search(
     resume_incomplete: bool = False,
     continue_on_error: bool = True,
     show_training_progress: bool = True,
+    only_combo_ids: Sequence[str] | None = None,
 ) -> GridSearchResult:
-    """Run every pending trial sequentially and update reports after each one."""
+    """Run selected combinations; retain the full plan in the shared manifest/reports."""
+    selected_trials = plan.trials
+    if only_combo_ids is not None:
+        selected_ids = tuple(only_combo_ids)
+        known_ids = {trial.combo_id for trial in plan.trials}
+        if (
+            not selected_ids
+            or len(set(selected_ids)) != len(selected_ids)
+            or not set(selected_ids) <= known_ids
+        ):
+            raise ValueError("only_combo_ids must contain unique, existing combination IDs")
+        selected_trials = tuple(t for t in plan.trials if t.combo_id in selected_ids)
     plan.search_directory.mkdir(parents=True, exist_ok=True)
     manifest_path = _write_or_validate_manifest(plan)
     skipped = 0
@@ -589,18 +625,21 @@ def run_grid_search(
             "use fresh restarts for strict scientific comparisons."
         )
 
-    for index, trial in enumerate(plan.trials, start=1):
+    for index, trial in enumerate(selected_trials, start=1):
         selected = _selected_record(trial)
         if selected is not None and selected[1].get("status") == "complete":
             skipped += 1
-            print(f"[{index}/{len(plan.trials)}] {trial.trial_id}: complete, skipped")
+            print(f"[{index}/{len(selected_trials)}] {trial.trial_id}: complete, skipped")
             continue
 
         resolved_device = trial.config.resolved_device()
         print(
-            f"[{index}/{len(plan.trials)}] {trial.trial_id}: starting on {resolved_device} | "
+            f"[{index}/{len(selected_trials)}] {trial.trial_id}: starting on {resolved_device} | "
             f"actor_lr={trial.config.actor_learning_rate:g} | "
             f"actor_frequency={trial.config.actor_update_frequency} | "
+            f"actor_penalty={trial.config.actor_disagreement_penalty:g} | "
+            f"q_rms_beta={trial.config.q_regularizer_coefficient:g}, "
+            f"schedule={trial.config.q_regularizer_schedule} | "
             f"critic_lr={trial.config.critic_learning_rate:g} | "
             f"target_lr/lambda={trial.config.target_critic_learning_rate:g}/"
             f"{trial.config.target_consistency_coefficient:g} | "
@@ -666,6 +705,7 @@ def leaderboard_html(search_directory: str | Path, *, limit: int = 20) -> str:
         "rank",
         "combo_id",
         "status",
+        *DESIGN_FIELDS,
         "score_mean",
         "score_std",
         "actor_learning_rate",

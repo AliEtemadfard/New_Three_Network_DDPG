@@ -1,45 +1,83 @@
-# New Three-Network DDPG
+# Three-Network DDPG: stochastic Actor B
 
-A notebook-centered implementation of a semi-gradient conservative
-actor / critic / target-critic algorithm.
+This branch continues the published `19a441d` snapshot with the successful B
+experiment and its parameter search. Failed entropy/regularizer variants are
+not included in this update. The inherited deterministic/DDPG baselines remain
+for compatibility and comparison.
 
-The Critic and Target Critic use independently sampled minibatches and fixed
-cross-bootstrap values during their respective updates:
+The Actor samples a bounded, state-dependent Gaussian:
 
-```text
-D  = r + gamma * mask * Q_target(s', actor(s')) - Q_critic(s, a)
-D' = r + gamma * mask * Q_critic(s', actor(s')) - Q_target(s, a)
-L_critic = 0.5 * mean(D^2)       # stop-gradient through Q_target next
-L_target = 0.5 * mean(D'^2)      # stop-gradient through Q_critic next
-```
+\[
+a=b+c\odot\tanh(\mu_\theta(s)+\exp(\ell_\theta(s))\odot\epsilon),
+\quad \epsilon\sim\mathcal N(0,I).
+\]
 
-The Actor maximizes mean Q minus a weighted absolute disagreement penalty.
-All three networks use distinct initialization seeds. A third, independent diagnostic minibatch
-measures the whiteboard first-order decrease inequality, its Adam-step analogue,
-and the actual held-out objective change before and after an update. A configurable
-guard stops a run cleanly after repeated evaluations with excessive action saturation.
+It maximizes **E[min(Qc(s,a), Qt(s,a))]**. Each Q minimizes its own detached
+cross-bootstrap half-MSE:
 
-## Windows setup
+\[
+L_c=\tfrac12\mathbb E[(r+\gamma m\,\operatorname{sg}Q_t(s',a')-Q_c(s,a))^2],
+\quad
+L_t=\tfrac12\mathbb E[(r+\gamma m\,\operatorname{sg}Q_c(s',a')-Q_t(s,a))^2].
+\]
+
+The two Qs use separate replay minibatches and independent Adam optimizers.
+All three directions are computed before any optimizer step. No policy entropy,
+external action noise or Q regularizer is active. See [the exact algorithm](docs/ALGORITHM_B.md).
+Legacy zero-valued config fields are accepted to load the saved B configuration;
+they do not enable excluded experimental objectives.
+
+## Run
+
+Use Python 3.11 with the dependencies in `pyproject.toml`:
 
 ```powershell
-git clone https://github.com/AliEtemadfard/New_Three_Network_DDPG.git
-cd New_Three_Network_DDPG
-conda env create -f environment.yml
-conda activate new-three-network-ddpg
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 jupyter lab
 ```
 
-Open `notebooks/main_experiment.ipynb` for the optimized three-network algorithm, or `notebooks/ddpg_experiment.ipynb` for the standard DDPG baseline. Select the **Python (new-three-network-ddpg)** kernel, edit the single `EXPERIMENT` cell, and run the notebook cells in order. Training starts only when you run the labeled training cell.
+Select the project's GPU kernel for CUDA. The reference used PyTorch 2.7.1+cu118
+and Gymnasium 1.1.1. Restart the kernel after source edits.
 
-The standard baseline follows the [original DDPG paper](https://arxiv.org/abs/1509.02971) actor/critic and target-network equations and the [OpenAI Spinning Up PyTorch DDPG](https://spinningup.openai.com/en/latest/algorithms/ddpg.html) defaults and update schedule. Its implementation is isolated under `src/three_network_ddpg/standard_ddpg/`; environment, replay, evaluation, metrics, checkpoint, and comparison plotting infrastructure is shared.
+- [Main experiment](notebooks/main_experiment.ipynb): fresh B run, 500k steps.
+  Enable `RUN_TRAINING=True` and run from the top.
+- [Parameter search](notebooks/stochastic_actor_grid_search.ipynb): execute setup
+  and preflight, set `ENABLE_TRAINING=True`, then execute **only the desired one
+  of the five trial cells**. Each cell runs only its own combination and seeds.
+  Running all cells after enabling training executes all five trials.
 
-Results are written to `outputs/<experiment-name>/<run-id>/`. Each run contains the resolved configuration, compact CSV metrics, a final summary, the generated figures, and (when enabled) one rotating `checkpoints/last.pt`. Figures are refreshed in place after every 10% of training and at completion. The notebook shows throttled progress and includes a dedicated cell for resuming an interrupted run in the same directory. Replay contents are not checkpointed, so a resumed session refills replay before optimization continues.
+| Cell | Change from the B control |
+|---|---|
+| 1 | None |
+| 2 | Actor LR: 2.5e-6 to 5e-6 |
+| 3 | Both Q LRs: 5e-4 to 2.5e-4 |
+| 4 | Initial pre-tanh std: 0.1 to 0.2 |
+| 5 | Lower log-std bound: -5 to -4 |
 
-For mechanical verification only (not scientific training):
+Each trial has a 500k training-step budget. The candidate values are editable
+in one configuration cell. One shared manifest and leaderboard keep results
+comparable even when cells run in a different order. Completed trials are skipped;
+interrupted trials restart fresh because replay contents are not checkpointed.
+Change the search name when changing the plan. Training is disabled in saved files.
+
+## Observed result and reporting
+
+The [reference configuration](configs/case_b_reference.json) produced final return
+**3085.53**, best scheduled mean **3762.87** at 480k, and last-ten mean **3542.90**.
+These are observations from one training seed, not a statistical superiority claim.
+See the [summary](results/case_b_seed1_summary.json) and
+[50 scheduled evaluations](results/case_b_seed1_evaluations.csv).
+The four parameter candidates have not completed long-run validation.
+
+The compact path omits unused Q forwards and per-step scalar reporting, retaining
+every optimizer update and finite checks. Tests compare full and compact weights,
+Adam state and RNG state. Evaluation and diagnostic schedules are preserved.
+Metrics are recorded every 500 steps; plots are generated at completion.
+`best.pt` preserves the best deterministic evaluation; `last.pt` supports resume.
+No checkpoints, full training logs or generated media are included in Git.
 
 ```powershell
-python -m pytest
-python -m ruff check .
-python -m ruff format --check .
+python -m pytest -q
+python -m ruff check src tests
+python -m ruff format --check src tests
 ```
