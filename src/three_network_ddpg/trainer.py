@@ -20,7 +20,7 @@ from .config import ExperimentConfig
 from .environments import EnvironmentSpec, inspect_environment, make_environment
 from .evaluation import PolicyPreview, evaluate_policy, preview_policy_episode, summarize_returns
 from .metrics import MetricsWriter, all_finite, append_metric_row
-from .networks import Actor, Critic
+from .networks import Actor, Critic, SquashedGaussianActor
 from .persistence import (
     atomic_checkpoint,
     atomic_json,
@@ -52,6 +52,9 @@ class _RunState:
     prior_runtime_seconds: float = 0.0
     resume_count: int = 0
     resumed_from: str | None = None
+    best_evaluation_return_mean: float | None = None
+    best_evaluation_step: int | None = None
+    last_stochastic_evaluation_returns: list[float] = field(default_factory=list)
 
 
 def _intermediate_figure_steps(total_environment_steps: int) -> frozenset[int]:
@@ -138,6 +141,7 @@ class Trainer:
         self.algorithm: ThreeNetworkAlgorithm | None = None
         self.replay_buffer: ReplayBuffer | None = None
         self._action_rng = np.random.default_rng(config.training_seed)
+        self._fresh_run_available = False
 
     def build(self) -> Trainer:
         """Create environments' dimensions, networks, optimizers, and replay storage."""
@@ -146,6 +150,7 @@ class Trainer:
         torch.manual_seed(self.config.training_seed)
         torch.backends.cudnn.deterministic = self.config.torch_deterministic
         torch.backends.cudnn.benchmark = self.config.cudnn_benchmark
+        self._action_rng = np.random.default_rng(self.config.training_seed)
 
         env = make_environment(self.config)
         try:
@@ -162,6 +167,7 @@ class Trainer:
             seed=self.config.training_seed,
             bootstrap_on_truncation=self.config.bootstrap_on_truncation,
         )
+        self._fresh_run_available = True
         return self
 
     def _build_algorithm(self, spec: EnvironmentSpec) -> ThreeNetworkAlgorithm:
@@ -169,11 +175,30 @@ class Trainer:
         actor_seed, critic_seed, target_seed = self.config.network_initialization_seeds
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(actor_seed)
-            actor = Actor(
+            actor_class = (
+                SquashedGaussianActor
+                if self.config.algorithm_variant
+                in {
+                    "symmetric_semi_gradient_stochastic_actor_v1",
+                    "symmetric_semi_gradient_policy_entropy_v1",
+                }
+                else Actor
+            )
+            actor_options = (
+                {
+                    "initial_std": self.config.actor_initial_std,
+                    "log_std_min": self.config.actor_log_std_min,
+                    "log_std_max": self.config.actor_log_std_max,
+                }
+                if actor_class is SquashedGaussianActor
+                else {}
+            )
+            actor = actor_class(
                 spec.observation_dim,
                 spec.action_low,
                 spec.action_high,
                 self.config.hidden_layers,
+                **actor_options,
             ).to(self.device)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(critic_seed)
@@ -204,6 +229,14 @@ class Trainer:
             tensor = torch.as_tensor(
                 np.asarray(observation, dtype=np.float32).reshape(1, -1), device=self.device
             )
+            if isinstance(algorithm.actor, SquashedGaussianActor):
+                action = (
+                    algorithm.sample_policy_action(tensor, stream="collection")
+                    .squeeze(0)
+                    .cpu()
+                    .numpy()
+                )
+                return action.astype(np.float32)
             action = algorithm.actor(tensor).squeeze(0).cpu().numpy()
         noise_scale = float(self.config.exploration_noise["std_fraction_of_action_scale"]) * (
             (spec.action_high - spec.action_low) / 2.0
@@ -277,7 +310,9 @@ class Trainer:
 
     def train(self, *, show_progress: bool = True) -> TrainingResult:
         """Start a new run with throttled notebook progress reporting."""
-        self._require_build()
+        self.assert_fresh_run()
+        # Consume before starting: even an interrupted run cannot silently reuse this state.
+        self._fresh_run_available = False
         run_directory = create_run_directory(self.config).resolve()
         atomic_json(run_directory / "config.json", self.config.to_dict())
         return self._run(
@@ -286,6 +321,15 @@ class Trainer:
             append_metrics=False,
             show_progress=show_progress,
         )
+
+    def assert_fresh_run(self) -> None:
+        """Reject reused weights/replay before creating any new run artifacts."""
+        _, _, replay = self._require_build()
+        if not self._fresh_run_available or len(replay):
+            raise RuntimeError(
+                "Fresh training requires a newly built Trainer with empty replay. "
+                "Use Trainer(config).build() before train(); use resume() for continuation."
+            )
 
     def resume(
         self,
@@ -300,6 +344,8 @@ class Trainer:
         The resumed session resets the environment and refills replay before updating again.
         """
         _, _, replay = self._require_build()
+        if len(replay):
+            raise RuntimeError("Resume requires a newly built Trainer with empty replay")
         resolved_run, checkpoint_path, payload = self._load_checkpoint(run_directory, checkpoint)
         self._restore_rng_state(payload["rng_state"])
         self._action_rng.bit_generator.state = copy.deepcopy(payload["action_rng_state"])
@@ -317,6 +363,11 @@ class Trainer:
             # Do not write pre-resume losses against new environment steps.
             latest={},
             last_evaluation_returns=list(payload.get("last_evaluation_returns", [])),
+            last_stochastic_evaluation_returns=list(
+                payload.get("last_stochastic_evaluation_returns", [])
+            ),
+            best_evaluation_return_mean=payload.get("best_evaluation_return_mean"),
+            best_evaluation_step=payload.get("best_evaluation_step"),
             prior_runtime_seconds=float(payload.get("runtime_seconds", 0.0)),
             resume_count=int(payload.get("resume_count", 0)) + 1,
             resumed_from=str(checkpoint_path),
@@ -346,6 +397,7 @@ class Trainer:
             raise ValueError(f"Unsupported checkpoint format: {checkpoint_path}")
         self._validate_resume_config(payload["config"])
         algorithm.load_state_dict(payload["algorithm"])
+        self._fresh_run_available = False
         return resolved_run, checkpoint_path, payload
 
     def _run(
@@ -372,7 +424,11 @@ class Trainer:
             show_progress,
         )
         reporter.report(state.environment_step, state.latest, force=True)
-        figure_refresh_steps = _intermediate_figure_steps(self.config.total_environment_steps)
+        figure_refresh_steps = (
+            _intermediate_figure_steps(self.config.total_environment_steps)
+            if getattr(self.config, "intermediate_figures", True)
+            else frozenset()
+        )
 
         try:
             observation, _ = env.reset(seed=self.config.training_seed)
@@ -424,6 +480,7 @@ class Trainer:
                             update_metrics = algorithm.update(
                                 critic_batch,
                                 target_batch,
+                                environment_step=environment_step,
                                 diagnostic_batch=(
                                     replay.sample(self.config.batch_size)
                                     if diagnostic_due
@@ -432,6 +489,15 @@ class Trainer:
                                 update_critic=due_critic,
                                 update_target_critic=due_target,
                                 update_actor=due_actor,
+                                collect_metrics=(
+                                    not self.config.compact_training_metrics
+                                    or diagnostic_due
+                                    or environment_step % self.config.metrics_frequency == 0
+                                    or environment_step % self.config.progress_frequency == 0
+                                    or environment_step % self.config.evaluation_frequency == 0
+                                    or environment_step in figure_refresh_steps
+                                    or environment_step == self.config.total_environment_steps
+                                ),
                             )
                         else:
                             update_metrics = algorithm.update(
@@ -468,6 +534,38 @@ class Trainer:
                         mean_return, std_return = summarize_returns(state.last_evaluation_returns)
                         state.latest["evaluation_return_mean"] = mean_return
                         state.latest["evaluation_return_std"] = std_return
+                        if (
+                            getattr(self.config, "algorithm_variant", None)
+                            == "symmetric_semi_gradient_policy_entropy_v1"
+                        ):
+                            state.last_stochastic_evaluation_returns = evaluate_policy(
+                                algorithm.actor,
+                                self.config,
+                                stochastic=True,
+                                sampling_seed=self.config.stochastic_evaluation_seed,
+                            )
+                            stochastic_mean, stochastic_std = summarize_returns(
+                                state.last_stochastic_evaluation_returns
+                            )
+                            state.latest["stochastic_evaluation_return_mean"] = stochastic_mean
+                            state.latest["stochastic_evaluation_return_std"] = stochastic_std
+                        if (
+                            state.best_evaluation_return_mean is None
+                            or mean_return > state.best_evaluation_return_mean
+                        ):
+                            state.best_evaluation_return_mean = mean_return
+                            state.best_evaluation_step = environment_step
+                            if self.config.save_checkpoint and getattr(
+                                self.config, "save_best_checkpoint", False
+                            ):
+                                self._save_last_checkpoint(
+                                    checkpoint_path.with_name("best.pt"),
+                                    state,
+                                    replay,
+                                    state.prior_runtime_seconds
+                                    + time.perf_counter()
+                                    - session_start,
+                                )
                         saturation = float(
                             state.latest.get("actor_action_saturation_fraction", 0.0)
                         )
@@ -525,6 +623,8 @@ class Trainer:
                         # Evaluation values belong only to the evaluation row and progress report.
                         state.latest.pop("evaluation_return_mean", None)
                         state.latest.pop("evaluation_return_std", None)
+                        state.latest.pop("stochastic_evaluation_return_mean", None)
+                        state.latest.pop("stochastic_evaluation_return_std", None)
 
                     if status == "actor_saturated":
                         break
@@ -581,6 +681,21 @@ class Trainer:
                 state.resume_count,
                 state.resumed_from,
             )
+            if getattr(self.config, "save_best_checkpoint", False):
+                summary["best_evaluation_return_mean"] = state.best_evaluation_return_mean
+                summary["best_evaluation_step"] = state.best_evaluation_step
+                summary["best_checkpoint"] = (
+                    "checkpoints/best.pt"
+                    if (run_directory / "checkpoints" / "best.pt").is_file()
+                    else None
+                )
+            if state.last_stochastic_evaluation_returns:
+                sm, ss = summarize_returns(state.last_stochastic_evaluation_returns)
+                summary["final_stochastic_evaluation_returns"] = (
+                    state.last_stochastic_evaluation_returns
+                )
+                summary["final_stochastic_evaluation_return_mean"] = sm
+                summary["final_stochastic_evaluation_return_std"] = ss
             atomic_json(run_directory / "summary.json", summary)
             if status != "complete":
                 reporter.finish_line()
@@ -610,6 +725,9 @@ class Trainer:
                 "actor_saturation_evaluation_streak": state.actor_saturation_evaluation_streak,
                 "latest": state.latest,
                 "last_evaluation_returns": state.last_evaluation_returns,
+                "last_stochastic_evaluation_returns": state.last_stochastic_evaluation_returns,
+                "best_evaluation_return_mean": state.best_evaluation_return_mean,
+                "best_evaluation_step": state.best_evaluation_step,
                 "runtime_seconds": runtime_seconds,
                 "resume_count": state.resume_count,
                 "rng_state": self._capture_rng_state(),
@@ -652,8 +770,31 @@ class Trainer:
         saved_config.setdefault("target_consistency_coefficient_floor", 0.0)
         saved_config.setdefault("target_consistency_decay_end_step", None)
         saved_config.setdefault("stability_diagnostic_frequency", 0)
+        # Pre-entropy baseline checkpoints remain usable with entropy disabled.
+        saved_config.setdefault("critic_q_entropy_coefficient", 0.0)
+        saved_config.setdefault("target_q_entropy_coefficient", 0.0)
+        saved_config.setdefault("q_entropy_temperature", 1.0)
+        saved_config.setdefault("q_entropy_num_actions", 16)
+        saved_config.setdefault("q_entropy_seed", 4_001)
+        saved_config.setdefault("q_regularizer_coefficient", 0.0)
+        saved_config.setdefault("q_regularizer_schedule", "constant")
+        saved_config.setdefault("q_regularizer_floor", 0.0)
+        saved_config.setdefault("q_regularizer_decay_end_step", None)
+        saved_config.setdefault("actor_initial_std", 0.1)
+        saved_config.setdefault("actor_log_std_min", -5.0)
+        saved_config.setdefault("actor_log_std_max", 2.0)
+        saved_config.setdefault("actor_sampling_seed", 5_001)
+        saved_config.setdefault("policy_entropy_initial_alpha", 0.1)
+        saved_config.setdefault("policy_entropy_learning_rate", 1e-4)
+        saved_config.setdefault("policy_entropy_target", None)
+        saved_config.setdefault("stochastic_evaluation_seed", 6_001)
+        saved_config.setdefault("save_best_checkpoint", False)
+        saved_config.setdefault("compact_training_metrics", False)
+        saved_config.setdefault("intermediate_figures", True)
         allowed_changes = {
             "checkpoint_frequency",
+            "compact_training_metrics",
+            "intermediate_figures",
             "device",
             "evaluation_frequency",
             "metrics_frequency",
@@ -672,7 +813,11 @@ class Trainer:
             self.config.target_consistency_coefficient_schedule != "constant"
             and self.config.target_consistency_decay_end_step is None
         )
-        if beta_uses_total_horizon or lambda_uses_total_horizon:
+        rms_uses_total_horizon = (
+            self.config.q_regularizer_schedule != "constant"
+            and self.config.q_regularizer_decay_end_step is None
+        )
+        if beta_uses_total_horizon or lambda_uses_total_horizon or rms_uses_total_horizon:
             # Without explicit decay ends, T defines a curve; changing it would jump a coefficient.
             allowed_changes.remove("total_environment_steps")
         current = self.config.to_dict()

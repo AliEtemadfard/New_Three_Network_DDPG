@@ -8,12 +8,29 @@ from types import SimpleNamespace
 import pytest
 
 from three_network_ddpg.grid_search import (
+    _evaluation_metrics,
     build_explicit_grid_plan,
     build_grid_plan,
     read_grid_leaderboard,
     refresh_grid_reports,
     run_grid_search,
 )
+
+
+def test_scores_use_actual_evaluations_instead_of_carried_forward_values(tmp_path: Path) -> None:
+    (tmp_path / "config.json").write_text(
+        json.dumps({"evaluation_frequency": 10, "total_environment_steps": 100}), encoding="utf-8"
+    )
+    metrics = tmp_path / "metrics.csv"
+    with metrics.open("w", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=["environment_step", "evaluation_return_mean"])
+        writer.writeheader()
+        for step in range(10, 32):
+            writer.writerow({"environment_step": step, "evaluation_return_mean": step // 10})
+    score = _evaluation_metrics(metrics, last_k=2)
+    assert score["score_last_k"] == 2.5
+    assert score["final_evaluation_return"] == 3
+    assert score["evaluation_auc"] == 2
 
 
 def test_explicit_grid_plan_keeps_coupled_lr_and_distance_combinations(

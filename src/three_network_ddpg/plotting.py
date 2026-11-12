@@ -262,9 +262,9 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
     draw(
         axes[0],
-        (("critic_loss", "J on Critic batch"), ("target_critic_loss", "J on Target batch")),
+        (("critic_loss", "Critic training loss"), ("target_critic_loss", "Target training loss")),
         "Objective",
-        "Shared objective on independent training batches",
+        "Semi-gradient training losses, including enabled regularizers",
     )
     draw(
         axes[1],
@@ -286,6 +286,66 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
     )
     axes[-1].set_xlabel("Environment step")
     created.append(_finish(figure, figures_directory / "symmetric_objective_terms.png"))
+
+    if any(value > 0 for value in _series(rows, "q_regularizer_coefficient_effective")[1]):
+        figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+        draw(
+            axes[0],
+            (("q_regularizer_coefficient_effective", "Shared beta(t)"),),
+            "Coefficient",
+            "RMS-Q regularizer schedule",
+        )
+        draw(
+            axes[1],
+            (("critic_q_rms", "Critic RMS Q"), ("target_q_rms", "Target RMS Q")),
+            "RMS Q",
+            "Q magnitudes on each training batch",
+        )
+        draw(
+            axes[2],
+            (
+                ("critic_bellman_component", "Critic Bellman"),
+                ("target_bellman_component", "Target Bellman"),
+                ("critic_q_regularizer_component", "Critic beta RMS Q"),
+                ("target_q_regularizer_component", "Target beta RMS Q"),
+            ),
+            "Loss component",
+            "Bellman and RMS-Q regularizer contributions",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "q_rms_regularization.png"))
+
+    if _series(rows, "critic_q_entropy")[1] or _series(rows, "target_q_entropy")[1]:
+        figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
+        draw(
+            axes[0],
+            (("critic_q_entropy", "Critic H"), ("target_q_entropy", "Target H")),
+            "Entropy (nats)",
+            "Boltzmann entropy over candidate actions within each state",
+        )
+        draw(
+            axes[1],
+            (
+                ("critic_q_entropy_normalized", "Critic H / log(K)"),
+                ("target_q_entropy_normalized", "Target H / log(K)"),
+            ),
+            "Normalized entropy",
+            "Candidate-action entropy relative to its maximum",
+        )
+        draw(
+            axes[2],
+            (
+                ("critic_bellman_component", "Critic Bellman term"),
+                ("target_bellman_component", "Target Bellman term"),
+                ("critic_q_entropy_component", "Critic -beta H"),
+                ("target_q_entropy_component", "Target -beta H"),
+            ),
+            "Loss component",
+            "Bellman and entropy contributions to training",
+            zero=True,
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "q_action_entropy.png"))
 
     figure, axes = plt.subplots(2, 2, figsize=(12, 8), sharex=True)
     draw(
@@ -343,28 +403,50 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         axes[-1].set_xlabel("Environment step")
         created.append(_finish(figure, figures_directory / f"{prefix}_batch_q_outputs.png"))
 
+    residual_actor = bool(_series(rows, "actor_residual_mean")[1])
     figure, axes = plt.subplots(3, 1, figsize=(10, 10), sharex=True)
     draw(
         axes[0],
         (
-            ("actor_q_critic_mean", "Critic Q"),
-            ("actor_q_target_mean", "Target Q"),
-            ("actor_q_average_mean", "Actor mean Q"),
-            ("actor_objective_drive", "Conservative Actor drive"),
+            (
+                ("actor_q_critic_next_mean", "Critic Q plus"),
+                ("actor_q_target_next_mean", "Target Q plus"),
+                ("actor_q_next_average_mean", "Mean Q plus"),
+            )
+            if residual_actor
+            else (
+                ("actor_q_critic_mean", "Critic Q"),
+                ("actor_q_target_mean", "Target Q"),
+                ("actor_q_average_mean", "Actor mean Q"),
+                ("actor_objective_drive", "Conservative Actor drive"),
+            )
         ),
         "Mean Q",
-        "Actor objective inputs",
+        "Actor next-state policy Q outputs" if residual_actor else "Actor objective inputs",
         zero=True,
     )
     draw(
         axes[1],
         (
-            ("actor_loss", "Actor loss"),
-            ("actor_q_gap_abs_mean", "Absolute Q gap"),
-            ("actor_disagreement_penalty", "Weighted disagreement penalty"),
+            (
+                ("actor_d_mean", "Mean D"),
+                ("actor_d_prime_mean", "Mean D-prime"),
+                ("actor_residual_mean", "Mean (D + D-prime) / 2"),
+                ("actor_loss", "Actor loss (negative objective)"),
+            )
+            if residual_actor
+            else (
+                ("actor_loss", "Actor loss"),
+                ("actor_q_gap_abs_mean", "Absolute Q gap"),
+                ("actor_disagreement_penalty", "Weighted disagreement penalty"),
+            )
         ),
         "Value",
-        "Actor loss and Q-network disagreement",
+        (
+            "Actor signed residual objective"
+            if residual_actor
+            else "Actor loss and Q-network disagreement"
+        ),
         zero=True,
     )
     draw(
@@ -378,7 +460,96 @@ def generate_figures(metrics_csv: str | Path, figures_directory: str | Path) -> 
         "Actor saturation and across-state variation",
     )
     axes[-1].set_xlabel("Environment step")
-    created.append(_finish(figure, figures_directory / "actor_mean_q_objective.png"))
+    actor_figure = (
+        "actor_mean_residual_objective.png" if residual_actor else "actor_mean_q_objective.png"
+    )
+    created.append(_finish(figure, figures_directory / actor_figure))
+
+    if _series(rows, "actor_policy_std_mean")[1]:
+        figure, axes = plt.subplots(4, 1, figsize=(10, 12), sharex=True)
+        draw(
+            axes[0],
+            (
+                ("actor_policy_std_mean", "Mean std"),
+                ("actor_policy_std_min", "Minimum std"),
+                ("actor_policy_std_max", "Maximum std"),
+            ),
+            "Pre-tanh std",
+            "Learned state-dependent exploration",
+        )
+        draw(
+            axes[1],
+            (("actor_policy_entropy_mc", "Sample estimate of -log pi"),),
+            "Nats (action units)",
+            "Squashed-policy entropy (differential entropy can be negative)",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (
+                ("actor_action_saturation_fraction", "Deterministic tanh(mean)"),
+                ("actor_sample_saturation_fraction", "Sampled policy action"),
+                ("actor_mean_tanh_slope", "Mean tanh derivative"),
+            ),
+            "Fraction / slope",
+            "Mean-policy and sampled-action saturation",
+        )
+        draw(
+            axes[3],
+            (("actor_mean_abs_logit", "Mean absolute pre-tanh mean"),),
+            "Absolute logit",
+            "Mean-head saturation pressure",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "stochastic_actor_exploration.png"))
+
+    if _series(rows, "policy_entropy_alpha")[1]:
+        figure, axes = plt.subplots(4, 1, figsize=(10, 12), sharex=True)
+        draw(
+            axes[0],
+            (("policy_entropy_alpha", "Alpha used by Actor and Q targets"),),
+            "Temperature",
+            "Automatic entropy temperature",
+        )
+        draw(
+            axes[1],
+            (
+                ("actor_policy_entropy_mc", "Measured policy entropy"),
+                ("policy_entropy_target", "Target entropy"),
+            ),
+            "Nats (action units)",
+            "Entropy regulation",
+            zero=True,
+        )
+        draw(
+            axes[2],
+            (
+                ("actor_policy_lower_clamp_fraction", "At lower log-std bound"),
+                ("actor_policy_upper_clamp_fraction", "At upper log-std bound"),
+            ),
+            "Fraction",
+            "Log-std clipping diagnostics",
+        )
+        draw(
+            axes[3],
+            (("actor_std_head_gradient_norm", "Std-head gradient norm"),),
+            "L2 norm",
+            "Direct learning signal for state-dependent std",
+        )
+        axes[-1].set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "policy_entropy_control.png"))
+        figure, axis = plt.subplots(figsize=(10, 5))
+        draw(
+            axis,
+            (
+                ("evaluation_return_mean", "Deterministic evaluation"),
+                ("stochastic_evaluation_return_mean", "Stochastic evaluation"),
+            ),
+            "Episode return",
+            "Evaluation with and without policy sampling",
+        )
+        axis.set_xlabel("Environment step")
+        created.append(_finish(figure, figures_directory / "policy_evaluation_modes.png"))
 
     figure, axis = plt.subplots(figsize=(10, 5))
     draw(
