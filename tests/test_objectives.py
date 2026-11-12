@@ -8,7 +8,6 @@ import torch
 from three_network_ddpg.algorithm import (
     _cosine,
     actor_objective_values,
-    semi_gradient_bellman_loss,
     symmetric_objective_values,
 )
 from three_network_ddpg.config import ExperimentConfig
@@ -98,24 +97,6 @@ def test_conservative_actor_penalizes_q_disagreement() -> None:
     torch.testing.assert_close(values.mean_q, torch.tensor(1.5))
     torch.testing.assert_close(values.disagreement_penalty, torch.tensor(0.5))
     torch.testing.assert_close(values.drive, torch.tensor(1.0))
-
-
-def test_semi_gradient_bellman_loss_detaches_bootstrap(batch: ReplayBatch) -> None:
-    q_current = torch.tensor([0.2, -0.1, 0.4, 0.7], requires_grad=True)
-    q_bootstrap = torch.tensor([0.1, 0.9, 0.3, -0.4], requires_grad=True)
-    loss = semi_gradient_bellman_loss(
-        batch,
-        q_current,
-        q_bootstrap,
-        gamma=0.93,
-    )
-    current_gradient, bootstrap_gradient = torch.autograd.grad(
-        loss,
-        (q_current, q_bootstrap),
-        allow_unused=True,
-    )
-    assert current_gradient is not None
-    assert bootstrap_gradient is None
 
 
 def test_zero_gradient_cosine_is_finite_and_marked_invalid() -> None:

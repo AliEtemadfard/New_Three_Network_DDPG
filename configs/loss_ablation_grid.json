@@ -1,0 +1,16 @@
+{
+  "search_name": "halfcheetah_shared-full-residual_3-modes_6-q-lrs_500k_cuda_20261112_v1",
+  "shared_q_learning_rates": [
+    2.5e-05,
+    5e-05,
+    0.0001,
+    0.0002,
+    0.0003,
+    0.0005
+  ],
+  "training_seeds": [
+    1
+  ],
+  "q_entropy_coefficient": 0.01,
+  "q_regularizer_coefficient": 0.01
+}

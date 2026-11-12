@@ -1,10 +1,7 @@
 from __future__ import annotations
 
 import copy
-import csv
-import json
-from dataclasses import asdict, replace
-from pathlib import Path
+from dataclasses import replace
 
 import pytest
 import torch
@@ -16,7 +13,6 @@ from three_network_ddpg.algorithm import (
     rms_q,
 )
 from three_network_ddpg.config import ExperimentConfig
-from three_network_ddpg.grid_search import build_explicit_grid_plan, run_grid_search
 from three_network_ddpg.replay_buffer import ReplayBatch
 from three_network_ddpg.trainer import Trainer
 
@@ -178,93 +174,3 @@ def test_old_variant_cannot_silently_enable_rms_and_resume_schedule_is_checked()
     Trainer(replace(config, total_environment_steps=2_000_000))._validate_resume_config(
         config.to_dict()
     )
-
-
-def test_grid_notebook_runs_exact_three_controlled_trials_and_reports_rms(
-    tmp_path: Path, monkeypatch
-) -> None:
-    notebook = json.loads(
-        Path("notebooks/conservative_q_regularizer_grid_search.ipynb").read_text(encoding="utf-8")
-    )
-    namespace = {}
-    for index in (1, 3):
-        exec(
-            compile("".join(notebook["cells"][index]["source"]), f"grid:cell-{index}", "exec"),
-            namespace,
-        )
-    designs = namespace["DESIGNS"]
-    original = namespace["PLAN"]
-    assert len(original.trials) == 3
-    assert [
-        (t.config.actor_disagreement_penalty, t.config.q_regularizer_coefficient)
-        for t in original.trials
-    ] == [(0.5, 0.01), (0, 0.01), (0.5, 0)]
-    reference = asdict(original.trials[0].config)
-    for trial in original.trials:
-        for k, v in asdict(trial.config).items():
-            if k not in {
-                "experiment_name",
-                "actor_disagreement_penalty",
-                "q_regularizer_coefficient",
-            }:
-                assert v == reference[k]
-    base = dict(namespace["BASE_EXPERIMENT"])
-    base.update(
-        environment_id="Pendulum-v1",
-        evaluation_seeds=[101],
-        evaluation_episodes=1,
-        total_environment_steps=8,
-        warmup_steps=2,
-        batch_size=4,
-        replay_capacity=32,
-        hidden_layers=[8],
-        evaluation_frequency=4,
-        metrics_frequency=1,
-        checkpoint_frequency=4,
-        max_episode_steps=3,
-        device="cpu",
-        q_regularizer_decay_end_step=8,
-        output_root=str(tmp_path),
-        stability_diagnostic_frequency=4,
-    )
-    plan = build_explicit_grid_plan(
-        search_name="three-case-smoke",
-        base_experiment=base,
-        trial_overrides=[d["overrides"] for d in designs],
-        training_seeds=[1],
-    )
-    order = []
-    original_train = Trainer.train
-
-    def record(self, **kwargs):
-        order.append(self.config.experiment_name)
-        return original_train(self, **kwargs)
-
-    monkeypatch.setattr(Trainer, "train", record)
-    result = run_grid_search(plan, show_training_progress=False, continue_on_error=False)
-    assert result.complete_trials == 3
-    assert order == [t.trial_id for t in plan.trials]
-    for index, trial in enumerate(plan.trials):
-        path = next((Path(trial.config.output_root) / trial.trial_id).glob("*/metrics.csv"))
-        rows = list(csv.DictReader(path.open()))
-        active = [r for r in rows if r["critic_q_rms"]]
-        for r in active:
-            beta = effective_q_regularizer_coefficient(trial.config, int(r["environment_step"]))
-            assert float(r["q_regularizer_coefficient_effective"]) == pytest.approx(beta)
-            for prefix, loss in [("critic", "critic_loss"), ("target", "target_critic_loss")]:
-                assert float(r[prefix + "_q_regularizer_component"]) == pytest.approx(
-                    beta * float(r[prefix + "_q_rms"])
-                )
-                assert float(r[loss]) == pytest.approx(
-                    float(r[prefix + "_bellman_component"])
-                    + float(r[prefix + "_q_regularizer_component"])
-                )
-            assert float(r["actor_disagreement_penalty"]) == pytest.approx(
-                trial.config.actor_disagreement_penalty * float(r["actor_q_gap_abs_mean"])
-            )
-        if index < 2:
-            assert (path.parent / "figures/q_rms_regularization.png").is_file()
-        assert float(active[-1]["q_regularizer_coefficient_effective"]) == 0
-    with result.trial_results_path.open() as f:
-        report = list(csv.DictReader(f))
-    assert [float(r["q_regularizer_coefficient"]) for r in report] == [0.01, 0.01, 0]

@@ -1,4 +1,4 @@
-"""Symmetric cross-bootstrap objectives with independent minibatches."""
+"""Shared full-residual Q objectives with independent minibatches."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ class SymmetricObjectiveValues:
     q_target_current: torch.Tensor
     q_critic_next: torch.Tensor
     q_target_next: torch.Tensor
-    bootstrap_entropy: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -37,8 +36,6 @@ class ActorObjectiveValues:
     disagreement_penalty: torch.Tensor
     drive: torch.Tensor
     loss: torch.Tensor
-    residual_d: torch.Tensor | None = None
-    residual_d_prime: torch.Tensor | None = None
     log_probability: torch.Tensor | None = None
 
 
@@ -50,7 +47,6 @@ def symmetric_objective_values(
     q_target_next: torch.Tensor,
     *,
     gamma: float,
-    bootstrap_entropy: torch.Tensor | None = None,
 ) -> SymmetricObjectiveValues:
     """Compute D, D-prime, and their shared squared objective."""
     reward = batch.rewards.flatten()
@@ -59,9 +55,8 @@ def symmetric_objective_values(
     q_target_current = q_target_current.flatten()
     q_critic_next = q_critic_next.flatten()
     q_target_next = q_target_next.flatten()
-    bonus = bootstrap_entropy.flatten() if bootstrap_entropy is not None else 0.0
-    residual_d = reward + mask * gamma * (q_target_next + bonus) - q_critic_current
-    residual_d_prime = reward + mask * gamma * (q_critic_next + bonus) - q_target_current
+    residual_d = reward + mask * gamma * q_target_next - q_critic_current
+    residual_d_prime = reward + mask * gamma * q_critic_next - q_target_current
     d_component = 0.5 * torch.mean(residual_d.square())
     d_prime_component = 0.5 * torch.mean(residual_d_prime.square())
     return SymmetricObjectiveValues(
@@ -74,7 +69,6 @@ def symmetric_objective_values(
         q_target_current,
         q_critic_next,
         q_target_next,
-        bootstrap_entropy,
     )
 
 
@@ -115,58 +109,6 @@ def effective_q_regularizer_coefficient(config: ExperimentConfig, environment_st
 def rms_q(values: torch.Tensor) -> torch.Tensor:
     """Batch-normalized L2 norm, including a finite zero subgradient at Q=0."""
     return torch.linalg.vector_norm(values.flatten(), ord=2) / math.sqrt(values.numel())
-
-
-def mean_residual_actor_objective_values(
-    batch: ReplayBatch,
-    q_critic_current: torch.Tensor,
-    q_target_current: torch.Tensor,
-    q_critic_next: torch.Tensor,
-    q_target_next: torch.Tensor,
-    actions: torch.Tensor,
-    *,
-    gamma: float,
-) -> ActorObjectiveValues:
-    """Maximize mean((D + D') / 2), differentiating both next-state Q paths.
-
-    Replay actions are fixed. Current-state Q values contribute to the value of
-    the residuals, while only Q(s', actor(s')) supplies the Actor gradient.
-    The residuals are signed and unsquared; gamma and terminal masks remain.
-    """
-    q_critic_next = q_critic_next.flatten()
-    q_target_next = q_target_next.flatten()
-    reward = batch.rewards.flatten()
-    discount = gamma * batch.bootstrap_mask.flatten()
-    d = reward + discount * q_target_next - q_critic_current.detach().flatten()
-    d_prime = reward + discount * q_critic_next - q_target_current.detach().flatten()
-    drive = 0.5 * (d + d_prime).mean()
-    mean_q = 0.5 * (q_critic_next + q_target_next).mean()
-    return ActorObjectiveValues(
-        actions,
-        q_critic_next,
-        q_target_next,
-        mean_q,
-        drive.new_zeros(()),
-        drive,
-        -drive,
-        d,
-        d_prime,
-    )
-
-
-def semi_gradient_bellman_loss(
-    batch: ReplayBatch,
-    q_current: torch.Tensor,
-    q_bootstrap: torch.Tensor,
-    *,
-    gamma: float,
-) -> torch.Tensor:
-    """Squared Bellman loss with an explicitly fixed bootstrap value."""
-    target = (
-        batch.rewards.flatten()
-        + batch.bootstrap_mask.flatten() * gamma * q_bootstrap.detach().flatten()
-    )
-    return 0.5 * torch.mean((target - q_current.flatten()).square())
 
 
 def _dot(
@@ -268,14 +210,7 @@ class ThreeNetworkAlgorithm:
         self.critic = critic
         self.target_critic = target_critic
         self.config = config
-        self.policy_entropy_enabled = (
-            config.algorithm_variant == "symmetric_semi_gradient_policy_entropy_v1"
-        )
-        stochastic = (
-            self.policy_entropy_enabled
-            or config.algorithm_variant == "symmetric_semi_gradient_stochastic_actor_v1"
-        )
-        if stochastic != isinstance(actor, SquashedGaussianActor):
+        if config.stochastic_actor != isinstance(actor, SquashedGaussianActor):
             raise ValueError("The Actor class must match the configured algorithm variant")
         # Separate streams keep evaluation and diagnostics from changing training samples.
         self._policy_rngs = {
@@ -299,34 +234,6 @@ class ThreeNetworkAlgorithm:
         self.target_critic_optimizer = torch.optim.Adam(
             target_critic.parameters(), lr=config.target_critic_learning_rate, **adam_options
         )
-        self.log_alpha = (
-            nn.Parameter(
-                actor.action_scale.new_tensor(math.log(config.policy_entropy_initial_alpha))
-            )
-            if self.policy_entropy_enabled
-            else None
-        )
-        self.alpha_optimizer = (
-            torch.optim.Adam(
-                [self.log_alpha],
-                lr=config.policy_entropy_learning_rate,
-                betas=config.adam_betas,
-                eps=config.adam_eps,
-            )
-            if self.log_alpha is not None
-            else None
-        )
-        # Transform a normalized-action entropy target into the density's action units.
-        normalized_target = config.policy_entropy_target
-        if normalized_target is None:
-            normalized_target = -float(actor.action_scale.numel())
-        self.target_entropy = normalized_target + float(actor.action_scale.log().sum().cpu())
-
-    def entropy_alpha(self) -> torch.Tensor:
-        """Detached temperature: Actor/Q losses never update log alpha."""
-        if self.log_alpha is None:
-            return self.actor.action_scale.new_zeros(())
-        return self.log_alpha.detach().exp()
 
     def _clip(self, module: nn.Module) -> None:
         if self.config.gradient_clipping is not None:
@@ -338,21 +245,10 @@ class ThreeNetworkAlgorithm:
         *,
         actor_requires_grad: bool,
         policy_noise: torch.Tensor | None = None,
-        entropy_alpha: torch.Tensor | None = None,
     ) -> SymmetricObjectiveValues:
-        bootstrap_entropy = None
-        if self.policy_entropy_enabled:
-            if policy_noise is None:
-                policy_noise = self._policy_noise(batch.next_observations, "training")
-            next_actions, log_prob = self.actor.rsample(batch.next_observations, policy_noise)
-            alpha = self.entropy_alpha() if entropy_alpha is None else entropy_alpha
-            bootstrap_entropy = -alpha * log_prob
-        else:
-            next_actions = self.sample_policy_action(batch.next_observations, noise=policy_noise)
+        next_actions = self.sample_policy_action(batch.next_observations, noise=policy_noise)
         if not actor_requires_grad:
             next_actions = next_actions.detach()
-            if bootstrap_entropy is not None:
-                bootstrap_entropy = bootstrap_entropy.detach()
         return symmetric_objective_values(
             batch,
             self.critic(batch.observations, batch.actions),
@@ -360,7 +256,6 @@ class ThreeNetworkAlgorithm:
             self.critic(batch.next_observations, next_actions),
             self.target_critic(batch.next_observations, next_actions),
             gamma=self.config.gamma,
-            bootstrap_entropy=bootstrap_entropy,
         )
 
     def _q_losses(
@@ -373,7 +268,7 @@ class ThreeNetworkAlgorithm:
         """Shared 0.5 E[D^2 + D'^2], differentiating only the selected Q.
 
         Keep both current and next-state outputs of the selected network live.
-        The other Q, policy samples, and any entropy bonus are held fixed.
+        The other Q and policy samples are held fixed.
         Independent minibatches estimate the same population objective.
         """
         return (
@@ -384,11 +279,6 @@ class ThreeNetworkAlgorithm:
                 critic_objective.q_critic_next,
                 critic_objective.q_target_next.detach(),
                 gamma=self.config.gamma,
-                bootstrap_entropy=(
-                    critic_objective.bootstrap_entropy.detach()
-                    if critic_objective.bootstrap_entropy is not None
-                    else None
-                ),
             ).total,
             symmetric_objective_values(
                 target_batch,
@@ -397,11 +287,6 @@ class ThreeNetworkAlgorithm:
                 target_objective.q_critic_next.detach(),
                 target_objective.q_target_next,
                 gamma=self.config.gamma,
-                bootstrap_entropy=(
-                    target_objective.bootstrap_entropy.detach()
-                    if target_objective.bootstrap_entropy is not None
-                    else None
-                ),
             ).total,
         )
 
@@ -427,20 +312,6 @@ class ThreeNetworkAlgorithm:
         return self.actor(observations)
 
     def _actor_objective(self, batch: ReplayBatch) -> ActorObjectiveValues:
-        if self.config.algorithm_variant == "symmetric_semi_gradient_mean_residual_actor_v1":
-            actions = self.actor(batch.next_observations)
-            with torch.no_grad():
-                q_critic_current = self.critic(batch.observations, batch.actions)
-                q_target_current = self.target_critic(batch.observations, batch.actions)
-            return mean_residual_actor_objective_values(
-                batch,
-                q_critic_current,
-                q_target_current,
-                self.critic(batch.next_observations, actions),
-                self.target_critic(batch.next_observations, actions),
-                actions,
-                gamma=self.config.gamma,
-            )
         log_probability = None
         if isinstance(self.actor, SquashedGaussianActor):
             actions, log_probability = self.actor.rsample(
@@ -454,10 +325,6 @@ class ThreeNetworkAlgorithm:
             actions,
             disagreement_penalty=self.config.actor_disagreement_penalty,
         )
-        if self.policy_entropy_enabled:
-            assert log_probability is not None
-            drive = objective.drive - self.entropy_alpha() * log_probability.mean()
-            objective = replace(objective, drive=drive, loss=-drive)
         return replace(objective, log_probability=log_probability)
 
     def _sample_q_entropy_actions(self, observations: torch.Tensor) -> torch.Tensor:
@@ -503,11 +370,10 @@ class ThreeNetworkAlgorithm:
         *,
         environment_step: int = 0,
         policy_noise: torch.Tensor | None = None,
-        entropy_alpha: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Full residual diagnostic plus regularizers at a fixed step/coefficient."""
         objective = self._shared_objective(
-            batch, actor_requires_grad=True, policy_noise=policy_noise, entropy_alpha=entropy_alpha
+            batch, actor_requires_grad=True, policy_noise=policy_noise
         )
         bellman = objective.total
         beta = effective_q_regularizer_coefficient(self.config, environment_step)
@@ -533,7 +399,7 @@ class ThreeNetworkAlgorithm:
             rms_component,
         )
 
-    def _update_b_without_metrics(
+    def _update_without_metrics(
         self,
         critic_batch: ReplayBatch,
         target_batch: ReplayBatch,
@@ -541,8 +407,9 @@ class ThreeNetworkAlgorithm:
         update_critic: bool,
         update_target_critic: bool,
         update_actor: bool,
+        environment_step: int,
     ) -> dict[str, float]:
-        """The same full-residual directions, without scalar reporting."""
+        """The same full-residual and Q-penalty directions, without scalar reporting."""
         for optimizer in (
             self.critic_optimizer,
             self.target_critic_optimizer,
@@ -556,6 +423,22 @@ class ThreeNetworkAlgorithm:
             critic_batch, critic_objective, target_batch, target_objective
         )
         actor_objective = self._actor_objective(critic_batch)
+        beta = effective_q_regularizer_coefficient(self.config, environment_step)
+        if beta > 0:
+            c_loss = c_loss + beta * rms_q(critic_objective.q_critic_current)
+            t_loss = t_loss + beta * rms_q(target_objective.q_target_current)
+        _, c_entropy = self._q_entropy_term(
+            self.critic,
+            critic_batch.observations,
+            self.config.critic_q_entropy_coefficient if update_critic else 0.0,
+        )
+        _, t_entropy = self._q_entropy_term(
+            self.target_critic,
+            target_batch.observations,
+            self.config.target_q_entropy_coefficient if update_target_critic else 0.0,
+        )
+        c_loss = c_loss + c_entropy
+        t_loss = t_loss + t_entropy
         directions = []
         for module, objective, due, ascent in (
             (self.critic, c_loss, update_critic, False),
@@ -596,17 +479,14 @@ class ThreeNetworkAlgorithm:
         collect_metrics: bool = True,
     ) -> dict[str, float]:
         """Use distinct Q-training batches and the Critic batch for the Actor."""
-        if (
-            not collect_metrics
-            and diagnostic_batch is None
-            and self.config.algorithm_variant == "symmetric_semi_gradient_stochastic_actor_v1"
-        ):
-            return self._update_b_without_metrics(
+        if not collect_metrics and diagnostic_batch is None and self.config.stochastic_actor:
+            return self._update_without_metrics(
                 critic_batch,
                 target_batch,
                 update_critic=update_critic,
                 update_target_critic=update_target_critic,
                 update_actor=update_actor,
+                environment_step=environment_step,
             )
         critic_parameters = tuple(self.critic.parameters())
         target_parameters = tuple(self.target_critic.parameters())
@@ -614,11 +494,6 @@ class ThreeNetworkAlgorithm:
         self.critic_optimizer.zero_grad(set_to_none=True)
         self.target_critic_optimizer.zero_grad(set_to_none=True)
         self.actor_optimizer.zero_grad(set_to_none=True)
-        alpha_before = self.entropy_alpha().clone()
-        alpha_loss = None
-        if self.alpha_optimizer is not None:
-            self.alpha_optimizer.zero_grad(set_to_none=True)
-
         critic_objective = self._shared_objective(critic_batch, actor_requires_grad=False)
         target_objective = self._shared_objective(target_batch, actor_requires_grad=False)
         actor_objective = self._actor_objective(critic_batch)
@@ -661,13 +536,6 @@ class ThreeNetworkAlgorithm:
             if update_actor
             else ()
         )
-        if self.log_alpha is not None and update_actor:
-            assert actor_objective.log_probability is not None
-            alpha_loss = -(
-                self.log_alpha * (actor_objective.log_probability.detach() + self.target_entropy)
-            ).mean()
-            self.log_alpha.grad = torch.autograd.grad(alpha_loss, self.log_alpha)[0].detach()
-
         if update_critic:
             _assign(critic_parameters, critic_gradients)
             self._clip(self.critic)
@@ -786,43 +654,6 @@ class ThreeNetworkAlgorithm:
                     actor_mean_tanh_slope=float((1 - normalized_mean.square()).mean().cpu()),
                     actor_mean_abs_logit=float(mean.abs().mean().cpu()),
                 )
-        if self.policy_entropy_enabled:
-            assert actor_objective.log_probability is not None
-            metrics.update(
-                policy_entropy_alpha=float(alpha_before.cpu()),
-                policy_entropy_target=self.target_entropy,
-                actor_policy_entropy_component=float(
-                    (-alpha_before * actor_objective.log_probability.mean()).detach().cpu()
-                ),
-                critic_bootstrap_entropy_mean=float(
-                    critic_objective.bootstrap_entropy.detach().mean().cpu()
-                ),
-                target_bootstrap_entropy_mean=float(
-                    target_objective.bootstrap_entropy.detach().mean().cpu()
-                ),
-            )
-            if alpha_loss is not None:
-                metrics["policy_entropy_alpha_loss"] = float(alpha_loss.detach().cpu())
-        if actor_objective.residual_d is not None:
-            # Existing current-state Actor Q fields retain their original meaning
-            # for historical runs. This variant records explicitly next-state Qs.
-            for name in (
-                "actor_q_critic_mean",
-                "actor_q_target_mean",
-                "actor_q_average_mean",
-                "actor_disagreement_penalty",
-                "actor_q_gap_abs_mean",
-            ):
-                metrics.pop(name)
-            assert actor_objective.residual_d_prime is not None
-            metrics.update(
-                actor_d_mean=float(actor_objective.residual_d.detach().mean().cpu()),
-                actor_d_prime_mean=float(actor_objective.residual_d_prime.detach().mean().cpu()),
-                actor_residual_mean=float(actor_objective.drive.detach().cpu()),
-                actor_q_critic_next_mean=float(actor_objective.q_critic.detach().mean().cpu()),
-                actor_q_target_next_mean=float(actor_objective.q_target.detach().mean().cpu()),
-                actor_q_next_average_mean=float(actor_objective.mean_q.detach().cpu()),
-            )
         for prefix, entropy, enabled in (
             (
                 "critic",
@@ -868,7 +699,6 @@ class ThreeNetworkAlgorithm:
                     diagnostic_candidates,
                     environment_step=environment_step,
                     policy_noise=diagnostic_policy_noise,
-                    entropy_alpha=alpha_before,
                 )
             )
             all_parameters = critic_parameters + target_parameters + actor_parameters
@@ -943,9 +773,6 @@ class ThreeNetworkAlgorithm:
             self.target_critic_optimizer.step()
         if update_actor:
             self.actor_optimizer.step()
-            if self.alpha_optimizer is not None:
-                self.alpha_optimizer.step()
-                metrics["policy_entropy_alpha_after"] = float(self.entropy_alpha().cpu())
 
         if stability is not None and diagnostic_batch is not None:
             critic_delta = _parameter_delta(
@@ -973,7 +800,6 @@ class ThreeNetworkAlgorithm:
                     stability["candidates"],  # type: ignore[arg-type]
                     environment_step=environment_step,
                     policy_noise=stability["policy_noise"],  # type: ignore[arg-type]
-                    entropy_alpha=alpha_before,
                 )
                 objective_after = float(after_total.cpu())
             objective_before = float(stability["objective_before"])
@@ -1009,18 +835,9 @@ class ThreeNetworkAlgorithm:
                 name: rng.get_state().clone() for name, rng in self._policy_rngs.items()
             },
         }
-        if self.log_alpha is not None:
-            result["log_alpha"] = self.log_alpha.detach().clone()
-            result["alpha_optimizer"] = self.alpha_optimizer.state_dict()
         return result
 
     def load_state_dict(self, state: dict[str, object]) -> None:
-        if self.log_alpha is not None:
-            if "log_alpha" not in state or "alpha_optimizer" not in state:
-                raise ValueError("Case C checkpoints require log_alpha and alpha_optimizer")
-            with torch.no_grad():
-                self.log_alpha.copy_(state["log_alpha"].to(self.log_alpha.device))
-            self.alpha_optimizer.load_state_dict(state["alpha_optimizer"])
         if "policy_rng_states" in state:
             for name, rng in self._policy_rngs.items():
                 rng.set_state(state["policy_rng_states"][name].cpu())  # type: ignore[index,union-attr]

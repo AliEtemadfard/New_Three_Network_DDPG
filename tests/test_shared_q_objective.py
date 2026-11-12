@@ -42,9 +42,7 @@ def test_optimizer_gradient_matches_finite_difference_and_updates_only_own_q(
 ):
     for module in (algorithm.actor, algorithm.critic, algorithm.target_critic):
         module.double()
-    batch = replace(
-        batch, **{name: value.double() for name, value in vars(batch).items()}
-    )
+    batch = replace(batch, **{name: value.double() for name, value in vars(batch).items()})
     target_batch = replace(
         batch,
         observations=batch.observations + 0.3,

@@ -12,7 +12,6 @@ import statistics
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
-from itertools import product
 from pathlib import Path
 from typing import Any
 
@@ -66,6 +65,11 @@ class GridSearchResult:
 
 DESIGN_FIELDS = (
     "algorithm_variant",
+    "q_objective",
+    "critic_q_entropy_coefficient",
+    "target_q_entropy_coefficient",
+    "q_entropy_temperature",
+    "q_entropy_num_actions",
     "actor_initial_std",
     "actor_log_std_min",
     "actor_log_std_max",
@@ -90,14 +94,7 @@ TRIAL_FIELDS = (
     "actor_learning_rate",
     "actor_update_frequency",
     "critic_learning_rate",
-    # REMOVED CRITIC AGREEMENT TERM:
-    # "critic_agreement_coefficient",
-    "critic_value_coefficient",
     "target_critic_learning_rate",
-    "target_consistency_coefficient",
-    "target_consistency_coefficient_schedule",
-    "target_consistency_coefficient_floor",
-    "target_consistency_decay_end_step",
     "run_directory",
     "failure",
 )
@@ -116,14 +113,7 @@ LEADERBOARD_FIELDS = (
     "actor_learning_rate",
     "actor_update_frequency",
     "critic_learning_rate",
-    # REMOVED CRITIC AGREEMENT TERM:
-    # "critic_agreement_coefficient",
-    "critic_value_coefficient",
     "target_critic_learning_rate",
-    "target_consistency_coefficient",
-    "target_consistency_coefficient_schedule",
-    "target_consistency_coefficient_floor",
-    "target_consistency_decay_end_step",
 )
 
 
@@ -136,125 +126,6 @@ def _validate_search_name(search_name: str) -> None:
         raise ValueError("search_name must be one non-empty path segment")
 
 
-def _unique_floats(values: Sequence[float], name: str) -> tuple[float, ...]:
-    normalized = tuple(float(value) for value in values)
-    if not normalized:
-        raise ValueError(f"{name} cannot be empty")
-    if any(value <= 0 for value in normalized):
-        raise ValueError(f"{name} values must be positive")
-    if len(set(normalized)) != len(normalized):
-        raise ValueError(f"{name} values must be unique")
-    return normalized
-
-
-def _unique_pairs(
-    values: Sequence[Sequence[float]],
-    name: str,
-) -> tuple[tuple[float, float], ...]:
-    normalized = tuple((float(pair[0]), float(pair[1])) for pair in values)
-    if not normalized:
-        raise ValueError(f"{name} cannot be empty")
-    if any(learning_rate <= 0 or coefficient < 0 for learning_rate, coefficient in normalized):
-        raise ValueError(f"{name} requires positive learning rates and non-negative coefficients")
-    if len(set(normalized)) != len(normalized):
-        raise ValueError(f"{name} entries must be unique")
-    return normalized
-
-
-def build_grid_plan(
-    *,
-    search_name: str,
-    base_experiment: Mapping[str, Any],
-    actor_learning_rates: Sequence[float],
-    training_seeds: Sequence[int],
-    critic_lr_coefficient_pairs: Sequence[Sequence[float]] | None = None,
-    target_lr_coefficient_pairs: Sequence[Sequence[float]] | None = None,
-    shared_critic_learning_rates: Sequence[float] | None = None,
-) -> GridSearchPlan:
-    """Expand a validated grid into deterministic trials.
-
-    ``shared_critic_learning_rates`` is the strict shared-rate mode used by the
-    team beta_c search: every trial assigns the same learning rate to the
-    Critic and Target Critic. It cannot be mixed with the independent paired
-    axes. The coefficient member of legacy ``critic_lr_coefficient_pairs`` is
-    accepted only for manifest compatibility and no longer affects the loss.
-    """
-    _validate_search_name(search_name)
-    actor_rates = _unique_floats(actor_learning_rates, "actor learning rates")
-    seeds = tuple(int(seed) for seed in training_seeds)
-    if not seeds or len(set(seeds)) != len(seeds):
-        raise ValueError("training_seeds must be non-empty and unique")
-    if any(seed < 0 for seed in seeds):
-        raise ValueError("training_seeds cannot be negative")
-
-    base = dict(base_experiment)
-    base.pop("resolved_device", None)
-    output_root = Path(base.pop("output_root", "outputs")).expanduser().resolve()
-    base.pop("experiment_name", None)
-    base.pop("training_seed", None)
-    search_directory = output_root / "grid_searches" / search_name
-    runs_root = search_directory / "runs"
-
-    if shared_critic_learning_rates is not None:
-        if critic_lr_coefficient_pairs is not None or target_lr_coefficient_pairs is not None:
-            raise ValueError(
-                "shared_critic_learning_rates cannot be combined with independent critic axes"
-            )
-        shared_rates = _unique_floats(
-            shared_critic_learning_rates,
-            "shared critic learning rates",
-        )
-        critic_coefficient = float(
-            base.get(
-                "critic_agreement_coefficient",
-                ExperimentConfig.critic_agreement_coefficient,
-            )
-        )
-        target_coefficient = float(
-            base.get(
-                "target_consistency_coefficient",
-                ExperimentConfig.target_consistency_coefficient,
-            )
-        )
-        combinations = (
-            ((rate, critic_coefficient), actor_rate, (rate, target_coefficient))
-            for rate, actor_rate in product(shared_rates, actor_rates)
-        )
-    else:
-        if critic_lr_coefficient_pairs is None or target_lr_coefficient_pairs is None:
-            raise ValueError("provide shared_critic_learning_rates or both independent critic axes")
-        critic_pairs = _unique_pairs(critic_lr_coefficient_pairs, "critic pairs")
-        target_pairs = _unique_pairs(target_lr_coefficient_pairs, "target critic pairs")
-        combinations = product(critic_pairs, actor_rates, target_pairs)
-
-    trials: list[GridTrial] = []
-    for combo_index, (critic_pair, actor_rate, target_pair) in enumerate(combinations, start=1):
-        combo_id = f"combo-{combo_index:03d}"
-        critic_rate, critic_coefficient = critic_pair
-        target_rate, target_coefficient = target_pair
-        for seed in seeds:
-            trial_id = f"{combo_id}_seed-{seed}"
-            values = {
-                **base,
-                "experiment_name": trial_id,
-                "output_root": str(runs_root),
-                "training_seed": seed,
-                "actor_learning_rate": actor_rate,
-                "critic_learning_rate": critic_rate,
-                "critic_agreement_coefficient": critic_coefficient,
-                "target_critic_learning_rate": target_rate,
-                "target_consistency_coefficient": target_coefficient,
-            }
-            trials.append(
-                GridTrial(
-                    combo_id=combo_id,
-                    trial_id=trial_id,
-                    config=ExperimentConfig.from_mapping(values),
-                )
-            )
-    return GridSearchPlan(search_name, search_directory, tuple(trials))
-
-
 def build_explicit_grid_plan(
     *,
     search_name: str,
@@ -264,9 +135,8 @@ def build_explicit_grid_plan(
 ) -> GridSearchPlan:
     """Build a curated grid where each combination is an explicit override map.
 
-    This is useful for controlled grids whose axes are intentionally coupled,
-    such as selecting a target-critic learning rate for each distance
-    coefficient while independently comparing actor update frequencies.
+    This keeps coupled choices explicit, such as one shared Q learning rate
+    and one optional Q penalty for each controlled ablation combination.
     """
     _validate_search_name(search_name)
     if not trial_overrides:
@@ -484,18 +354,7 @@ def _trial_rows(plan: GridSearchPlan, last_k: int) -> list[dict[str, Any]]:
                 "actor_learning_rate": config.actor_learning_rate,
                 "actor_update_frequency": config.actor_update_frequency,
                 "critic_learning_rate": config.critic_learning_rate,
-                # REMOVED CRITIC AGREEMENT TERM:
-                # "critic_agreement_coefficient": config.critic_agreement_coefficient,
-                "critic_value_coefficient": config.critic_value_coefficient,
                 "target_critic_learning_rate": config.target_critic_learning_rate,
-                "target_consistency_coefficient": config.target_consistency_coefficient,
-                "target_consistency_coefficient_schedule": (
-                    config.target_consistency_coefficient_schedule
-                ),
-                "target_consistency_coefficient_floor": (
-                    config.target_consistency_coefficient_floor
-                ),
-                "target_consistency_decay_end_step": config.target_consistency_decay_end_step,
                 "run_directory": str(run_directory) if run_directory is not None else "",
                 "failure": summary.get("failure") or "",
             }
@@ -547,18 +406,7 @@ def _leaderboard_rows(
                 "actor_learning_rate": first["actor_learning_rate"],
                 "actor_update_frequency": first["actor_update_frequency"],
                 "critic_learning_rate": first["critic_learning_rate"],
-                # REMOVED CRITIC AGREEMENT TERM:
-                # "critic_agreement_coefficient": first["critic_agreement_coefficient"],
-                "critic_value_coefficient": first["critic_value_coefficient"],
                 "target_critic_learning_rate": first["target_critic_learning_rate"],
-                "target_consistency_coefficient": first["target_consistency_coefficient"],
-                "target_consistency_coefficient_schedule": first[
-                    "target_consistency_coefficient_schedule"
-                ],
-                "target_consistency_coefficient_floor": first[
-                    "target_consistency_coefficient_floor"
-                ],
-                "target_consistency_decay_end_step": first["target_consistency_decay_end_step"],
             }
         )
 
@@ -641,10 +489,9 @@ def run_grid_search(
             f"q_rms_beta={trial.config.q_regularizer_coefficient:g}, "
             f"schedule={trial.config.q_regularizer_schedule} | "
             f"critic_lr={trial.config.critic_learning_rate:g} | "
-            f"target_lr/lambda={trial.config.target_critic_learning_rate:g}/"
-            f"{trial.config.target_consistency_coefficient:g} | "
-            f"lambda_schedule={trial.config.target_consistency_coefficient_schedule} | "
-            f"lambda_floor={trial.config.target_consistency_coefficient_floor:g}"
+            f"target_lr={trial.config.target_critic_learning_rate:g} | "
+            f"q_entropy_beta={trial.config.critic_q_entropy_coefficient:g}/"
+            f"{trial.config.target_q_entropy_coefficient:g}"
         )
         trainer: Trainer | None = None
         try:
@@ -711,14 +558,7 @@ def leaderboard_html(search_directory: str | Path, *, limit: int = 20) -> str:
         "actor_learning_rate",
         "actor_update_frequency",
         "critic_learning_rate",
-        # REMOVED CRITIC AGREEMENT TERM:
-        # "critic_agreement_coefficient",
-        "critic_value_coefficient",
         "target_critic_learning_rate",
-        "target_consistency_coefficient",
-        "target_consistency_coefficient_schedule",
-        "target_consistency_coefficient_floor",
-        "target_consistency_decay_end_step",
     )
     header = "".join(f"<th>{html.escape(column)}</th>" for column in columns)
     body = "".join(

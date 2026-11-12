@@ -1,17 +1,14 @@
 from __future__ import annotations
 
 import copy
-import json
 import math
-from dataclasses import asdict, replace
-from pathlib import Path
+from dataclasses import replace
 
 import numpy as np
 import pytest
 import torch
 
 from three_network_ddpg.algorithm import ThreeNetworkAlgorithm
-from three_network_ddpg.config import ExperimentConfig
 from three_network_ddpg.networks import Critic, SquashedGaussianActor
 from three_network_ddpg.trainer import Trainer
 
@@ -62,7 +59,6 @@ def test_compact_and_full_b_have_identical_weights_adam_and_rngs(small_config, b
         full.update(batch, batch, diagnostic_batch=diagnostic)
         compact.update(batch, batch, diagnostic_batch=diagnostic, collect_metrics=False)
         assert_same(full.state_dict(), compact.state_dict())
-    assert compact.log_alpha is None and not compact.policy_entropy_enabled
 
 
 def test_compact_keeps_required_q_forwards_and_checks_nonfinite(small_config, batch):
@@ -127,48 +123,3 @@ def test_trainer_reporting_optimization_preserves_b_trajectory(small_config, tmp
     assert_same(full.replay_buffer.rng_state(), fast.replay_buffer.rng_state())
     assert_same(full._action_rng.bit_generator.state, fast._action_rng.bit_generator.state)
     assert r1.summary["final_evaluation_returns"] == r2.summary["final_evaluation_returns"]
-
-
-def test_main_uses_shared_full_residual_with_original_b_actor_and_settings():
-    n = json.loads(Path("notebooks/main_experiment.ipynb").read_text(encoding="utf-8"))
-    ns = {}
-    exec("".join(n["cells"][2]["source"]), ns)
-    current = ExperimentConfig.from_mapping(ns["EXPERIMENT"])
-    old = json.loads(Path("configs/case_b_reference.json").read_text())
-    reference = ExperimentConfig.from_mapping(old)
-    a, b = asdict(reference), asdict(current)
-    assert {k for k in a if a[k] != b[k]} <= {
-        "experiment_name",
-        "output_root",
-        "metrics_frequency",
-        "checkpoint_frequency",
-        "compact_training_metrics",
-        "intermediate_figures",
-        "save_best_checkpoint",
-    }
-    assert not ns["RUN_TRAINING"]
-    assert current.q_objective == "shared_full_residual_v1"
-    assert "shared-full-residual" in current.experiment_name
-
-
-def test_grid_default_is_five_b_cases_without_starting_training(tmp_path):
-    n = json.loads(Path("notebooks/stochastic_actor_grid_search.ipynb").read_text(encoding="utf-8"))
-    ns = {}
-    for i in [1, 3]:
-        exec("".join(n["cells"][i]["source"]), ns)
-    ns["SEARCH_NAME"] = "test-b-plan"
-    ns["BASE_EXPERIMENT"]["output_root"] = str(tmp_path)
-    ns["BASE_EXPERIMENT"]["device"] = "cpu"
-    exec("".join(n["cells"][5]["source"]), ns)
-    assert ns["PLAN"].combination_count == 5
-    assert len(ns["PLAN"].trials) == 5
-    assert not ns["PLAN"].search_directory.exists()
-    assert ns["ENABLE_TRAINING"] is False
-    execution_cells = [
-        "".join(c["source"])
-        for c in n["cells"]
-        if c["cell_type"] == "code" and "RESULT_" in "".join(c["source"])
-    ]
-    assert len(execution_cells) == 5
-    for number, source in enumerate(execution_cells, 1):
-        assert f"run_selected_trial({number})" in source

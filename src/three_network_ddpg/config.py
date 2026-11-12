@@ -36,20 +36,15 @@ class ExperimentConfig:
     critic_update_frequency: int = 1
     target_critic_update_frequency: int = 1
     actor_disagreement_penalty: float = 0.5
-    # Case B: state-dependent Gaussian before tanh, with no entropy bonus.
+    # State-dependent Gaussian before tanh; the Actor always maximizes minimum Q.
     actor_initial_std: float = 0.1
     actor_log_std_min: float = -5.0
     actor_log_std_max: float = 2.0
     actor_sampling_seed: int = 5_001
-    # Active only in the explicit case C maximum-entropy variant.
-    policy_entropy_initial_alpha: float = 0.1
-    policy_entropy_learning_rate: float = 1e-4
-    policy_entropy_target: float | None = None  # normalized action units; None -> -action_dim
-    stochastic_evaluation_seed: int = 6_001
     save_best_checkpoint: bool = False
     compact_training_metrics: bool = False
     intermediate_figures: bool = True
-    # Shared RMS-Q regularizer for the explicit conservative/minimum-Q variant.
+    # Applied only to each Q network's own current-state replay-action values.
     q_regularizer_coefficient: float = 0.0
     q_regularizer_schedule: str = "constant"
     q_regularizer_floor: float = 0.0
@@ -66,18 +61,6 @@ class ExperimentConfig:
     actor_saturation_stop_threshold: float | None = 0.9
     actor_saturation_stop_patience: int = 3
     actor_saturation_stop_minimum_step: int = 40_000
-
-    # REMOVED CRITIC AGREEMENT TERM: retained only to load older configs; it is a no-op.
-    critic_agreement_coefficient: float = 0.0
-    critic_value_coefficient: float = 0.0  # beta_c * sqrt(mean_batch(Q_c(s,a)^2))
-    critic_value_coefficient_schedule: str = "constant"
-    critic_value_coefficient_floor: float = 0.0
-    critic_value_decay_end_step: int | None = None
-    target_consistency_coefficient: float = 0.0  # legacy no-op
-    target_consistency_coefficient_schedule: str = "constant"
-    target_consistency_coefficient_floor: float = 0.0
-    target_consistency_decay_end_step: int | None = None
-    target_value_coefficient: float = 0.0  # notebook beta; zero disables the term
 
     hidden_layers: tuple[int, ...] = (256, 256)
     activation: str = "relu"
@@ -98,7 +81,7 @@ class ExperimentConfig:
     )
     bootstrap_on_truncation: bool = True
     evaluation_frequency: int = 2_500
-    evaluation_episodes: int = 10
+    evaluation_episodes: int = 5
     metrics_frequency: int = 100
     progress_frequency: int = 1_000
     checkpoint_frequency: int = 5_000
@@ -108,6 +91,14 @@ class ExperimentConfig:
     max_episode_steps: int | None = None
     save_checkpoint: bool = True
     output_root: str = "outputs"
+
+    @property
+    def stochastic_actor(self) -> bool:
+        return self.algorithm_variant in {
+            "symmetric_semi_gradient_stochastic_actor_v1",
+            "shared_full_residual_stochastic_q_entropy_v1",
+            "shared_full_residual_stochastic_q_rms_v1",
+        }
 
     @classmethod
     def from_mapping(cls, values: dict[str, Any]) -> ExperimentConfig:
@@ -155,14 +146,14 @@ class ExperimentConfig:
         if self.algorithm_variant not in {
             "symmetric_semi_gradient_conservative_actor_v2",
             "symmetric_semi_gradient_q_action_entropy_v1",
-            "symmetric_semi_gradient_mean_residual_actor_v1",
             "symmetric_semi_gradient_conservative_q_rms_v1",
             "symmetric_semi_gradient_stochastic_actor_v1",
-            "symmetric_semi_gradient_policy_entropy_v1",
+            "shared_full_residual_stochastic_q_entropy_v1",
+            "shared_full_residual_stochastic_q_rms_v1",
         }:
             raise ValueError(
                 "algorithm_variant must identify the conservative baseline, "
-                "Q-action entropy, mean-residual Actor, conservative RMS-Q, "
+                "Q-action entropy, conservative RMS-Q, "
                 "or stochastic Actor variant"
             )
         if not all(
@@ -180,40 +171,15 @@ class ExperimentConfig:
             or not 0 <= self.actor_sampling_seed < 2**63 - 2
         ):
             raise ValueError("actor_sampling_seed must be an integer in [0, 2**63 - 2)")
-        if self.algorithm_variant in {
-            "symmetric_semi_gradient_stochastic_actor_v1",
-            "symmetric_semi_gradient_policy_entropy_v1",
-        }:
+        if self.stochastic_actor:
             if self.actor_disagreement_penalty != 0.5:
                 raise ValueError(
                     "Stochastic cases require the minimum-Q Actor objective (penalty=0.5)"
                 )
-            if any(
-                (
-                    self.q_regularizer_coefficient,
-                    self.critic_q_entropy_coefficient,
-                    self.target_q_entropy_coefficient,
-                    self.critic_value_coefficient,
-                    self.target_value_coefficient,
-                    self.critic_agreement_coefficient,
-                    self.target_consistency_coefficient,
-                )
-            ):
-                raise ValueError("Stochastic cases disable RMS-Q and candidate-action Q entropy")
             if float(self.exploration_noise.get("std_fraction_of_action_scale", -1)) != 0.0:
                 raise ValueError(
                     "Stochastic cases use policy sampling without external action noise"
                 )
-        for name in ("policy_entropy_initial_alpha", "policy_entropy_learning_rate"):
-            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
-                raise ValueError(f"{name} must be finite and positive")
-        if self.policy_entropy_target is not None and not math.isfinite(self.policy_entropy_target):
-            raise ValueError("policy_entropy_target must be finite or None")
-        if (
-            type(self.stochastic_evaluation_seed) is not int
-            or not 0 <= self.stochastic_evaluation_seed < 2**63
-        ):
-            raise ValueError("stochastic_evaluation_seed must be an integer in [0, 2**63)")
         if type(self.save_best_checkpoint) is not bool:
             raise ValueError("save_best_checkpoint must be boolean")
         for name in ("compact_training_metrics", "intermediate_figures"):
@@ -225,7 +191,10 @@ class ExperimentConfig:
                 raise ValueError(f"{name} must be finite and non-negative")
         if (
             self.critic_q_entropy_coefficient > 0.0 or self.target_q_entropy_coefficient > 0.0
-        ) and self.algorithm_variant != "symmetric_semi_gradient_q_action_entropy_v1":
+        ) and self.algorithm_variant not in {
+            "symmetric_semi_gradient_q_action_entropy_v1",
+            "shared_full_residual_stochastic_q_entropy_v1",
+        }:
             raise ValueError("Nonzero Q entropy requires the entropy algorithm_variant")
         if not math.isfinite(self.q_entropy_temperature) or self.q_entropy_temperature <= 0.0:
             raise ValueError("q_entropy_temperature must be finite and positive")
@@ -238,12 +207,15 @@ class ExperimentConfig:
             or self.actor_disagreement_penalty < 0
         ):
             raise ValueError("actor_disagreement_penalty must be finite and non-negative")
-        rms_variant = self.algorithm_variant == "symmetric_semi_gradient_conservative_q_rms_v1"
+        rms_variant = self.algorithm_variant in {
+            "symmetric_semi_gradient_conservative_q_rms_v1",
+            "shared_full_residual_stochastic_q_rms_v1",
+        }
         for name in ("q_regularizer_coefficient", "q_regularizer_floor"):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
                 raise ValueError(f"{name} must be finite and non-negative")
         if self.q_regularizer_coefficient > 0 and not rms_variant:
-            raise ValueError("Q regularization requires the conservative_q_rms algorithm_variant")
+            raise ValueError("Q regularization requires a q_rms algorithm_variant")
         if self.q_regularizer_schedule not in {"constant", "linear_to_zero", "linear_to_floor"}:
             raise ValueError(
                 "q_regularizer_schedule must be constant, linear_to_zero, or linear_to_floor"
@@ -260,11 +232,6 @@ class ExperimentConfig:
         decay_end = self.q_regularizer_decay_end_step or self.total_environment_steps
         if self.q_regularizer_schedule != "constant" and self.warmup_steps >= decay_end:
             raise ValueError("Q regularizer decay must end after warmup_steps")
-        if (
-            self.algorithm_variant == "symmetric_semi_gradient_mean_residual_actor_v1"
-            and self.actor_disagreement_penalty != 0.0
-        ):
-            raise ValueError("The mean-residual Actor requires actor_disagreement_penalty=0")
         if (
             self.actor_saturation_stop_threshold is not None
             and not 0.0 < (self.actor_saturation_stop_threshold) <= 1.0
@@ -286,79 +253,8 @@ class ExperimentConfig:
             self.critic_learning_rate,
             self.target_critic_learning_rate,
         )
-        if any(rate <= 0 for rate in learning_rates):
+        if any(not math.isfinite(rate) or rate <= 0 for rate in learning_rates):
             raise ValueError("All learning rates must be positive")
-        objective_coefficients = (
-            # REMOVED CRITIC AGREEMENT TERM:
-            # self.critic_agreement_coefficient,
-            self.critic_value_coefficient,
-            self.target_consistency_coefficient,
-            self.target_value_coefficient,
-        )
-        if any(coefficient < 0 for coefficient in objective_coefficients):
-            raise ValueError("Objective coefficients beta_c, lambda, and beta cannot be negative")
-        if self.critic_value_coefficient_floor < 0:
-            raise ValueError("critic_value_coefficient_floor cannot be negative")
-        if self.critic_value_coefficient_floor > self.critic_value_coefficient:
-            raise ValueError(
-                "critic_value_coefficient_floor cannot exceed critic_value_coefficient"
-            )
-        valid_beta_c_schedules = {"constant", "linear_to_zero", "linear_to_floor"}
-        if self.critic_value_coefficient_schedule not in valid_beta_c_schedules:
-            raise ValueError(
-                "critic_value_coefficient_schedule must be 'constant', "
-                "'linear_to_zero', or 'linear_to_floor'"
-            )
-        if (
-            self.critic_value_coefficient_schedule == "linear_to_zero"
-            and self.critic_value_coefficient_floor != 0.0
-        ):
-            raise ValueError("linear_to_zero requires critic_value_coefficient_floor=0")
-        decay_end_step = self.critic_value_decay_end_step or self.total_environment_steps
-        if self.critic_value_decay_end_step is not None and self.critic_value_decay_end_step <= 0:
-            raise ValueError("critic_value_decay_end_step must be positive or None")
-        if (
-            self.critic_value_coefficient_schedule != "constant"
-            and self.warmup_steps >= decay_end_step
-        ):
-            raise ValueError(
-                "adaptive beta_c requires warmup_steps < critic_value_decay_end_step "
-                "(or total_environment_steps when no decay end is set)"
-            )
-        if self.target_consistency_coefficient_floor < 0:
-            raise ValueError("target_consistency_coefficient_floor cannot be negative")
-        if self.target_consistency_coefficient_floor > self.target_consistency_coefficient:
-            raise ValueError(
-                "target_consistency_coefficient_floor cannot exceed target_consistency_coefficient"
-            )
-        valid_lambda_schedules = {"constant", "linear_to_zero", "linear_to_floor"}
-        if self.target_consistency_coefficient_schedule not in valid_lambda_schedules:
-            raise ValueError(
-                "target_consistency_coefficient_schedule must be 'constant', "
-                "'linear_to_zero', or 'linear_to_floor'"
-            )
-        if (
-            self.target_consistency_coefficient_schedule == "linear_to_zero"
-            and self.target_consistency_coefficient_floor != 0.0
-        ):
-            raise ValueError("linear_to_zero requires target_consistency_coefficient_floor=0")
-        lambda_decay_end_step = (
-            self.target_consistency_decay_end_step or self.total_environment_steps
-        )
-        if (
-            self.target_consistency_decay_end_step is not None
-            and self.target_consistency_decay_end_step <= 0
-        ):
-            raise ValueError("target_consistency_decay_end_step must be positive or None")
-        if (
-            self.target_consistency_coefficient_schedule != "constant"
-            and self.warmup_steps >= lambda_decay_end_step
-        ):
-            raise ValueError(
-                "adaptive target consistency requires "
-                "warmup_steps < target_consistency_decay_end_step "
-                "(or total_environment_steps when no decay end is set)"
-            )
         if any(coefficient < 0 for coefficient in self.adam_betas):
             raise ValueError("Adam beta values cannot be negative")
         if any(coefficient >= 1 for coefficient in self.adam_betas):

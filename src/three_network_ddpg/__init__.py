@@ -1,11 +1,10 @@
-"""Optimized three-network deterministic policy-gradient implementation."""
+"""Three-network experiments with shared full-residual Q objectives."""
 
 from .config import ExperimentConfig
 from .grid_search import (
     GridSearchPlan,
     GridSearchResult,
     build_explicit_grid_plan,
-    build_grid_plan,
     leaderboard_html,
     read_grid_leaderboard,
     refresh_grid_reports,
@@ -20,7 +19,6 @@ __all__ = [
     "Trainer",
     "TrainingResult",
     "build_explicit_grid_plan",
-    "build_grid_plan",
     "leaderboard_html",
     "read_grid_leaderboard",
     "refresh_grid_reports",

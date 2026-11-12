@@ -47,12 +47,11 @@ def _assert_nested_equal(before: object, after: object) -> None:
         assert before == after
 
 
-@pytest.mark.parametrize("actor_variant", ["conservative", "entropy", "mean_residual"])
+@pytest.mark.parametrize("actor_variant", ["conservative", "entropy"])
 def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     tmp_path, small_config: ExperimentConfig, actor_variant: str
 ) -> None:
     entropy_enabled = actor_variant == "entropy"
-    residual_actor = actor_variant == "mean_residual"
     config = replace(
         small_config,
         experiment_name="mechanical-smoke",
@@ -74,11 +73,6 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
                 "q_entropy_num_actions": 4,
             }
             if entropy_enabled
-            else {
-                "algorithm_variant": "symmetric_semi_gradient_mean_residual_actor_v1",
-                "actor_disagreement_penalty": 0.0,
-            }
-            if residual_actor
             else {}
         ),
     )
@@ -125,9 +119,6 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     }
     if entropy_enabled:
         expected_figures.add("q_action_entropy.png")
-    if residual_actor:
-        expected_figures.remove("actor_mean_q_objective.png")
-        expected_figures.add("actor_mean_residual_objective.png")
     assert {path.name for path in result.figure_paths} == expected_figures
     with result.metrics_path.open(newline="", encoding="utf-8") as file:
         rows = list(csv.DictReader(file))
@@ -139,15 +130,7 @@ def test_tiny_training_run_creates_compact_artifacts_and_isolated_evaluation(
     assert rows[-1]["target_d_component"] != ""
     assert rows[-1]["target_d_prime_component"] != ""
     assert rows[-1]["target_critic_loss"] != ""
-    if residual_actor:
-        assert rows[-1]["actor_q_average_mean"] == ""
-        assert rows[-1]["actor_q_critic_next_mean"] != ""
-        assert rows[-1]["actor_q_target_next_mean"] != ""
-        assert float(rows[-1]["actor_residual_mean"]) == pytest.approx(
-            0.5 * (float(rows[-1]["actor_d_mean"]) + float(rows[-1]["actor_d_prime_mean"]))
-        )
-    else:
-        assert rows[-1]["actor_q_average_mean"] != ""
+    assert rows[-1]["actor_q_average_mean"] != ""
     assert rows[-1]["actor_action_abs_mean"] != ""
     assert rows[-1]["actor_action_saturation_fraction"] != ""
     assert rows[-1]["actor_action_dimension_std_min"] != ""

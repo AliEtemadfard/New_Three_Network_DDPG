@@ -1,206 +1,102 @@
 # New Three-Network DDPG
 
-A notebook-centered implementation of semi-gradient
-actor / critic / target-critic experiments.
-
-The Critic and Target Critic use independently sampled minibatches and fixed
-cross-bootstrap values during their respective updates:
+Notebook-centered HalfCheetah experiments with an independently trained Actor,
+Critic and Target Critic. The current Q objective is **shared full residual**:
 
 ```text
-D  = r + gamma * mask * Q_target(s', actor(s')) - Q_critic(s, a)
-D' = r + gamma * mask * Q_critic(s', actor(s')) - Q_target(s, a)
-L_critic = 0.5 * mean(D^2)       # stop-gradient through Q_target next
-L_target = 0.5 * mean(D'^2)      # stop-gradient through Q_critic next
+D  = r + gamma * mask * Qt(s', sampled_policy_action) - Qc(s,a)
+D' = r + gamma * mask * Qc(s', sampled_policy_action) - Qt(s,a)
+L  = 0.5 * mean(D^2 + D'^2)
 ```
 
-The conservative baseline Actor maximizes mean Q minus a weighted absolute disagreement penalty.
-All three networks use distinct initialization seeds. A third, independent diagnostic minibatch
-measures the whiteboard first-order decrease inequality, its Adam-step analogue,
-and the actual held-out objective change before and after an update. A configurable
-guard stops a run cleanly after repeated evaluations with excessive action saturation.
+Each Q minimizes this same population loss on its own replay minibatch. Both
+current and next outputs of the selected Q carry gradients; the other Q and policy
+sample are fixed. All three directions are computed before optimizer steps.
+The Target Critic has its own Adam optimizer. The stochastic Actor maximizes
+`mean(min(Qc(s,a), Qt(s,a)))`; evaluation uses tanh(mean).
 
-## Three-run conservative Actor / RMS-Q grid
+## Three modes, six Q learning rates
 
-Open [`notebooks/conservative_q_regularizer_grid_search.ipynb`](notebooks/conservative_q_regularizer_grid_search.ipynb).
-It prepares three sequential 500k CUDA trials with identical seeds, learning
-rates, Gaussian exploration, architecture, warmup, replay, and evaluation:
+Open [loss_ablation_grid_search.ipynb](notebooks/loss_ablation_grid_search.ipynb).
 
-| Trial | Actor objective to maximize | Q regularization |
+| Mode | Addition to each Q loss | Trial cells |
 |---|---|---|
-| 1 | Mean Q minus 0.5 absolute Q disagreement, exactly minimum Q | Decaying RMS-Q |
-| 2 | Mean Q, no disagreement penalty | Same decaying RMS-Q |
-| 3 | Same conservative Actor as trial 1 | Disabled |
+| Baseline | None | 01?06 |
+| Q-action entropy | -0.01 mean(H(softmax(Q(s,a_k)/1))), K=16 uniform bounded actions per state | 07?12 |
+| Q regularization | beta(t) sqrt(mean(Q(s,a_replay)^2)) | 13?18 |
 
-All Actor objectives use `Q(s, actor(s))` on the Critic minibatch. Entropy is off.
-The Q losses keep their independent semi-gradient cross-bootstrap terms:
+Six **shared Critic/Target Critic LRs**:
+`2.5e-5, 5e-5, 1e-4, 2e-4, 3e-4, 5e-4`.
+Actor LR stays `2.5e-6` to isolate Q-step sensitivity. The smaller rates probe the
+new next-state gradient paths; the former `5e-4` endpoint is retained. They are
+candidates, not established optima. RMS beta stays 0.01 through 25k warmup, then
+decays linearly to zero at the fixed 500k horizon. Each Q's own replay-action
+outputs receive the penalty. The Actor loss is unchanged.
 
-```text
-L_critic = 0.5 mean(D^2)  + beta(t) sqrt(mean(Q_critic(s,a)^2))
-L_target = 0.5 mean(D'^2) + beta(t) sqrt(mean(Q_target(s,a)^2))
-```
+All modes use the same stochastic Actor, seeds, sampling streams, architecture,
+replay, warmup, updates and evaluation. Seed 1 is the default:
+**18 x 500k = 9M training interactions**, plus evaluation. Additional training seeds
+receive distinct initialization/policy streams paired across combinations.
+One training seed provides an exploratory comparison.
 
-The shared `q_regularizer_coefficient` starts at `0.01`, stays fixed through
-25k warmup, then decreases linearly to zero at step 500k. The fixed decay end
-keeps this trajectory unchanged if a run is later extended. This copies the
-**schedule** from the older 3873.13-return run; that run used a different
-algorithm and does not validate applying RMS regularization to both current Qs.
-The new variant is `symmetric_semi_gradient_conservative_q_rms_v1`.
+The entropy formula/settings come from the previous positive Q-action entropy run.
+That run was interrupted and used a deterministic Actor and the older Q loss.
+It does not establish success for this adaptation. Policy entropy and automatic
+alpha tuning have been removed. [Formulas and evidence](docs/SHARED_FULL_RESIDUAL.md).
 
-Run setup, configuration, and preflight; then enable `RUN_GRID_SEARCH=True` in
-the run cell. Completed trials are skipped on rerun; interrupted trials restart
-fresh because `resume_incomplete=False`. Use a new search name for a changed
-design. Reports identify the Actor penalty and RMS-Q schedule, and score the
-last ten actual evaluations. Metrics and `q_rms_regularization.png` separate
-the Bellman/RMS contributions. Planning does not start the long runs.
+1. Restart the `new-three-network-ddpg-gpu` kernel after source changes.
+2. Run setup, configuration, plan and preflight.
+3. Set `ENABLE_TRAINING=True`, then execute a desired numbered trial cell.
+4. For all 18 sequential trials, also set `RUN_ALL=True` and use the full-grid cell.
 
-## Restored B and parameter grid
+Planning creates no run directories and starts no training. Saved switches are off.
+Edit [grid settings](configs/loss_ablation_grid.json) and the shared
+[reference configuration](configs/shared_full_residual_reference.json); use a new
+search name after changing the design. Each independent cell runs only its own
+combination and retains the full manifest/leaderboard. Completed trials are skipped;
+interrupted trials restart fresh because replay is not checkpointed.
 
-[`main_experiment.ipynb`](notebooks/main_experiment.ipynb) now runs the completed
-**B** algorithm, with lighter reporting. The successful configuration is preserved
-in [`configs/case_b_reference.json`](configs/case_b_reference.json).
+Reports under `outputs/grid_searches/<search_name>/` include `manifest.json`,
+`trial_results.csv` and `leaderboard.csv`. Only fully completed combinations rank,
+using the last ten actual evaluations. Reports identify all LRs, Q loss,
+entropy settings and RMS schedule. Non-finite updates and repeated mean-policy
+saturation stop the affected trial without claiming completion.
 
-```text
-a = action_bias + action_scale * tanh(mu(s) + exp(log_std(s)) * epsilon)
-J_actor = mean(min(Qc(s,a), Qt(s,a)))
-y_c = r + gamma * mask * stop_grad(Qt(s', sampled_policy_action))
-y_t = r + gamma * mask * stop_grad(Qc(s', sampled_policy_action))
-```
+## Other maintained entry points
 
-There is no policy entropy, alpha optimizer, RMS-Q penalty, candidate-action Q
-entropy, external action noise, Polyak copy, or new loss term. The two Qs retain
-separate replay minibatches and independent Adam optimizers. All three directions
-are calculated before any optimizer step. B's hard log-std bounds remain `[-5, 2]`.
-The main control matches B's training settings; reporting/storage is lighter.
+[main_experiment.ipynb](notebooks/main_experiment.ipynb) prepares the current
+unregularized stochastic control using the same reference JSON. Training is
+disabled until `RUN_TRAINING=True`. Legacy semi-gradient checkpoints are rejected.
+A same-config resume refills replay; it is not an exact continuation.
 
-Open [`stochastic_actor_grid_search.ipynb`](notebooks/stochastic_actor_grid_search.ipynb)
-for five sequential 500k CUDA candidates:
+[ddpg_experiment.ipynb](notebooks/ddpg_experiment.ipynb) and
+`src/three_network_ddpg/standard_ddpg/` retain the separate standard DDPG comparison.
+Deterministic conservative/Q-entropy/RMS library modes remain for numerical checks.
+The ablation grid always uses the stochastic Actor.
 
-| Trial | Change from B control |
-|---|---|
-| 1 | None |
-| 2 | Actor LR: `2.5e-6` -> `5e-6` |
-| 3 | Both Q LRs: `5e-4` -> `2.5e-4` |
-| 4 | Initial pre-tanh std: `0.1` -> `0.2` |
-| 5 | Lower log-std bound: `-5` -> `-4` |
-
-The values are hypotheses, not validated improvements. The default one-at-a-time
-search uses 2.5M total training interactions. The four candidate values are editable; each has its own execution cell. Extra training seeds get paired
-network/policy seeds across combinations. Rank by the last ten actual evaluations;
-partial runs are not completed results. Completed trials are skipped; interrupted
-trials restart fresh because replay is not checkpointed.
-
-Compact reporting skips unused Q forwards and scalar metric extraction on steps
-that are not reported. Finite loss/gradient checks remain on every update. Tests
-compare weights, Adam state, RNG state, and short environment trajectories with
-the full B path. The original 1k diagnostic timing/sampler consumption and 10k x
-10 deterministic evaluation schedule are retained. Metrics are written every
-500 steps, checkpoints every 25k plus best evaluations, and plots only once at
-completion. This reduces processing overhead without removing optimizer updates.
-Avoiding unnecessary device synchronizations follows the
-[PyTorch performance guidance](https://docs.pytorch.org/tutorials/recipes/recipes/tuning_guide.html).
-
-Restart `new-three-network-ddpg-gpu` after source edits. Enable `RUN_TRAINING=True`
-in the main notebook, or set `ENABLE_TRAINING=True` in the grid and execute only
-the desired one of its five independent trial cells.
-Both are disabled in the saved notebooks. Long-run results of the candidates are
-untested. The original full B runner is retained in
-[`stochastic_actor_no_entropy_experiment.ipynb`](notebooks/stochastic_actor_no_entropy_experiment.ipynb);
-C remains available in [`policy_entropy_experiment.ipynb`](notebooks/policy_entropy_experiment.ipynb).
-
-## Mean-residual Actor experiment
-
-The earlier experiment used `symmetric_semi_gradient_mean_residual_actor_v1`
-with entropy disabled and `actor_disagreement_penalty=0`. The Actor maximizes
-the signed, unsquared mean residual:
-
-```text
-J_actor = mean((D + D') / 2)
-L_actor = -J_actor
-grad_actor = mean(0.5 * gamma * mask * (grad_actor Q_target_plus + grad_actor Q_critic_plus))
-```
-
-Here `Q_plus = Q(s', actor(s'))`. Replay actions, rewards, and current-state Q
-values are fixed for the Actor; both next-state Q paths remain differentiable
-through the action. Gamma and terminal masks are retained. The two Q networks
-keep their original semi-gradient Bellman updates and separate minibatches.
-All directions use the weights from before the optimizer steps.
-
-That 500k CUDA experiment was named
-`halfcheetah_mean-residual-actor_no-entropy_500k_cuda_v1`.
-The current main notebook prepares the restored B algorithm described above.
-Start from fresh networks and restart the kernel after source edits. Resuming
-a different objective into this variant is rejected. Metrics record Actor D,
-D-prime, their signed average, and both next-state Q values separately;
-`actor_mean_residual_objective.png` displays this objective. The held-out
-stability objective remains the sum of squared residuals used for diagnosis.
-
-## Candidate-action Q entropy experiment
-
-The pre-entropy implementation is preserved on
-[`snapshot/halfcheetah-semi-gradient-stable-500k-v3`](https://github.com/AliEtemadfard/New_Three_Network_DDPG/tree/snapshot/halfcheetah-semi-gradient-stable-500k-v3),
-commit `19a441d`. Its single-seed HalfCheetah-v5 run completed 500k steps with
-final evaluation return 2508.23 and best recorded mean 2608.23. This is observed
-stability for that run, not a general convergence guarantee.
-
-The optional entropy variant preserves the deterministic actor and the detached
-cross-bootstrap Bellman targets. For **each state**, sample K independent actions
-uniformly within the environment's action bounds. For each Q network separately:
-
-```text
-p_j(k | s) = softmax_k(Q_j(s, a_k) / tau)
-H_j(s) = -sum_k p_j(k | s) log p_j(k | s)
-L_critic = 0.5 mean(D^2) - beta_critic mean(H_critic(s))
-L_target = 0.5 mean(D'^2) - beta_target mean(H_target(s))
-```
-
-Entropy is in nats, bounded by `log(K)`; it is computed over candidate actions
-within a state, never over unrelated transitions or over the two critics.
-Positive beta encourages a flatter action-value distribution. This can also
-reduce useful distinctions between actions; higher return is **not validated**.
-It is a Q regularizer, not policy entropy or SAC. Actor actions and the other Q
-network receive no gradient from a network's entropy term.
-
-Set `algorithm_variant="symmetric_semi_gradient_q_action_entropy_v1"` and configure
-`critic_q_entropy_coefficient`, `target_q_entropy_coefficient`,
-`q_entropy_temperature`, `q_entropy_num_actions`, and `q_entropy_seed`.
-Library coefficients default to zero: no candidate forward passes or extra RNG
-draws occur when disabled. The earlier entropy experiment used both beta values
-0.01, tau 1, and K 16. The current main notebook disables this candidate-action Q entropy;
-the archived C notebook uses policy entropy. The main B notebook uses neither entropy term. More candidates add Q-network compute and memory cost.
-
-Candidate sampling uses a dedicated CPU generator, saved in checkpoints. The
-held-out stability diagnostic includes both entropy terms and reuses identical
-validation candidates before and after each update. Its Bellman and entropy
-components are logged separately. `q_action_entropy.png` shows raw/normalized
-entropy and weighted loss contributions. These diagnostics do not establish a
-return improvement. Older baseline configs/checkpoints load with entropy off;
-resuming with different entropy settings is rejected to avoid mixing experiments.
-
-## Windows setup
+## Setup and checks
 
 ```powershell
-git clone https://github.com/AliEtemadfard/New_Three_Network_DDPG.git
-cd New_Three_Network_DDPG
 conda env create -f environment.yml
 conda activate new-three-network-ddpg
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 jupyter lab
 ```
 
-Open `notebooks/main_experiment.ipynb` for the optimized three-network algorithm, or `notebooks/ddpg_experiment.ipynb` for the standard DDPG baseline. Select the **Python (new-three-network-ddpg)** kernel, edit the single `EXPERIMENT` cell, and run the notebook cells in order. Training starts only when you run the labeled training cell.
-
-The standard baseline follows the [original DDPG paper](https://arxiv.org/abs/1509.02971) actor/critic and target-network equations and the [OpenAI Spinning Up PyTorch DDPG](https://spinningup.openai.com/en/latest/algorithms/ddpg.html) defaults and update schedule. Its implementation is isolated under `src/three_network_ddpg/standard_ddpg/`; environment, replay, evaluation, metrics, checkpoint, and comparison plotting infrastructure is shared.
-
-Results are written to `outputs/<experiment-name>/<run-id>/`. Each run contains the resolved configuration, compact CSV metrics, a final summary, the generated figures, and (when enabled) one rotating `checkpoints/last.pt`. Figures are refreshed in place after every 10% of training and at completion. The notebook shows throttled progress and includes a dedicated cell for resuming an interrupted run in the same directory. Replay contents are not checkpointed, so a resumed session refills replay before optimization continues.
-
-For mechanical verification only (not scientific training):
+For an existing CUDA environment, select its matching Jupyter kernel. Preflight
+prints interpreter, package path, source hash and device. Explicit CUDA requests
+fail when unavailable rather than silently changing the experiment to CPU.
 
 ```powershell
 python -m pytest
-python -m ruff check .
-python -m ruff format --check .
+python -m ruff check src tests
+python -m ruff format --check src tests
 ```
 
-Fresh-run protection: `train()` rejects previously used Trainers or populated replay. Rebuild with `Trainer(config).build()` for a new run. The main training cell constructs a new Trainer automatically; `build()` also resets the exploration RNG. Interrupted continuation uses a newly built Trainer and `resume()`. The restored B runner starts from fresh state; existing experiment artifacts are preserved.
+Tests cover full-residual gradients, masks, pre-update ordering, isolated Q penalties,
+full/compact weights/Adam/RNG equality, selected cells, checkpoints, reporting and
+short environment runs. These mechanical checks do not establish reward improvement.
 
-The B grid now has five independent execution cells. Set `ENABLE_TRAINING=True`, run setup/preflight, then execute only the desired trial cell. Each selection shares the full manifest/leaderboard and runs no other combination. Exact formulas: [Algorithm B](docs/ALGORITHM_B.md).
+Superseded notebooks, unused objective branches, no-op beta fields and temporary
+test/cache files were removed. Real saved research outputs/checkpoints are retained
+and ignored by Git. [Cleanup scope](docs/SHARED_FULL_RESIDUAL.md#cleanup).

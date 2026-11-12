@@ -54,7 +54,6 @@ class _RunState:
     resumed_from: str | None = None
     best_evaluation_return_mean: float | None = None
     best_evaluation_step: int | None = None
-    last_stochastic_evaluation_returns: list[float] = field(default_factory=list)
 
 
 def _intermediate_figure_steps(total_environment_steps: int) -> frozenset[int]:
@@ -175,22 +174,14 @@ class Trainer:
         actor_seed, critic_seed, target_seed = self.config.network_initialization_seeds
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(actor_seed)
-            actor_class = (
-                SquashedGaussianActor
-                if self.config.algorithm_variant
-                in {
-                    "symmetric_semi_gradient_stochastic_actor_v1",
-                    "symmetric_semi_gradient_policy_entropy_v1",
-                }
-                else Actor
-            )
+            actor_class = SquashedGaussianActor if self.config.stochastic_actor else Actor
             actor_options = (
                 {
                     "initial_std": self.config.actor_initial_std,
                     "log_std_min": self.config.actor_log_std_min,
                     "log_std_max": self.config.actor_log_std_max,
                 }
-                if actor_class is SquashedGaussianActor
+                if self.config.stochastic_actor
                 else {}
             )
             actor = actor_class(
@@ -363,9 +354,6 @@ class Trainer:
             # Do not write pre-resume losses against new environment steps.
             latest={},
             last_evaluation_returns=list(payload.get("last_evaluation_returns", [])),
-            last_stochastic_evaluation_returns=list(
-                payload.get("last_stochastic_evaluation_returns", [])
-            ),
             best_evaluation_return_mean=payload.get("best_evaluation_return_mean"),
             best_evaluation_step=payload.get("best_evaluation_step"),
             prior_runtime_seconds=float(payload.get("runtime_seconds", 0.0)),
@@ -535,21 +523,6 @@ class Trainer:
                         state.latest["evaluation_return_mean"] = mean_return
                         state.latest["evaluation_return_std"] = std_return
                         if (
-                            getattr(self.config, "algorithm_variant", None)
-                            == "symmetric_semi_gradient_policy_entropy_v1"
-                        ):
-                            state.last_stochastic_evaluation_returns = evaluate_policy(
-                                algorithm.actor,
-                                self.config,
-                                stochastic=True,
-                                sampling_seed=self.config.stochastic_evaluation_seed,
-                            )
-                            stochastic_mean, stochastic_std = summarize_returns(
-                                state.last_stochastic_evaluation_returns
-                            )
-                            state.latest["stochastic_evaluation_return_mean"] = stochastic_mean
-                            state.latest["stochastic_evaluation_return_std"] = stochastic_std
-                        if (
                             state.best_evaluation_return_mean is None
                             or mean_return > state.best_evaluation_return_mean
                         ):
@@ -623,8 +596,6 @@ class Trainer:
                         # Evaluation values belong only to the evaluation row and progress report.
                         state.latest.pop("evaluation_return_mean", None)
                         state.latest.pop("evaluation_return_std", None)
-                        state.latest.pop("stochastic_evaluation_return_mean", None)
-                        state.latest.pop("stochastic_evaluation_return_std", None)
 
                     if status == "actor_saturated":
                         break
@@ -689,13 +660,6 @@ class Trainer:
                     if (run_directory / "checkpoints" / "best.pt").is_file()
                     else None
                 )
-            if state.last_stochastic_evaluation_returns:
-                sm, ss = summarize_returns(state.last_stochastic_evaluation_returns)
-                summary["final_stochastic_evaluation_returns"] = (
-                    state.last_stochastic_evaluation_returns
-                )
-                summary["final_stochastic_evaluation_return_mean"] = sm
-                summary["final_stochastic_evaluation_return_std"] = ss
             atomic_json(run_directory / "summary.json", summary)
             if status != "complete":
                 reporter.finish_line()
@@ -725,7 +689,6 @@ class Trainer:
                 "actor_saturation_evaluation_streak": state.actor_saturation_evaluation_streak,
                 "latest": state.latest,
                 "last_evaluation_returns": state.last_evaluation_returns,
-                "last_stochastic_evaluation_returns": state.last_stochastic_evaluation_returns,
                 "best_evaluation_return_mean": state.best_evaluation_return_mean,
                 "best_evaluation_step": state.best_evaluation_step,
                 "runtime_seconds": runtime_seconds,
@@ -756,41 +719,13 @@ class Trainer:
 
     def _validate_resume_config(self, saved_config: dict[str, Any]) -> None:
         saved_config = dict(saved_config)
-        # Checkpoints created before beta was restored are exactly beta=0 runs.
-        saved_config.setdefault("target_value_coefficient", 0.0)
-        # Checkpoints created before beta_c was added are exactly beta_c=0 runs.
-        saved_config.setdefault("critic_value_coefficient", 0.0)
-        # Checkpoints created before scheduling used a constant beta_c.
-        saved_config.setdefault("critic_value_coefficient_schedule", "constant")
-        # Older checkpoints did not support a positive floor or independent decay horizon.
-        saved_config.setdefault("critic_value_coefficient_floor", 0.0)
-        saved_config.setdefault("critic_value_decay_end_step", None)
-        # Older checkpoints used a constant target-consistency coefficient.
-        saved_config.setdefault("target_consistency_coefficient_schedule", "constant")
-        saved_config.setdefault("target_consistency_coefficient_floor", 0.0)
-        saved_config.setdefault("target_consistency_decay_end_step", None)
-        saved_config.setdefault("stability_diagnostic_frequency", 0)
-        # Pre-entropy baseline checkpoints remain usable with entropy disabled.
+        # Missing candidate-action fields mean entropy was disabled. The Q
+        # objective identity is still mandatory; legacy losses cannot resume.
         saved_config.setdefault("critic_q_entropy_coefficient", 0.0)
         saved_config.setdefault("target_q_entropy_coefficient", 0.0)
         saved_config.setdefault("q_entropy_temperature", 1.0)
         saved_config.setdefault("q_entropy_num_actions", 16)
         saved_config.setdefault("q_entropy_seed", 4_001)
-        saved_config.setdefault("q_regularizer_coefficient", 0.0)
-        saved_config.setdefault("q_regularizer_schedule", "constant")
-        saved_config.setdefault("q_regularizer_floor", 0.0)
-        saved_config.setdefault("q_regularizer_decay_end_step", None)
-        saved_config.setdefault("actor_initial_std", 0.1)
-        saved_config.setdefault("actor_log_std_min", -5.0)
-        saved_config.setdefault("actor_log_std_max", 2.0)
-        saved_config.setdefault("actor_sampling_seed", 5_001)
-        saved_config.setdefault("policy_entropy_initial_alpha", 0.1)
-        saved_config.setdefault("policy_entropy_learning_rate", 1e-4)
-        saved_config.setdefault("policy_entropy_target", None)
-        saved_config.setdefault("stochastic_evaluation_seed", 6_001)
-        saved_config.setdefault("save_best_checkpoint", False)
-        saved_config.setdefault("compact_training_metrics", False)
-        saved_config.setdefault("intermediate_figures", True)
         allowed_changes = {
             "checkpoint_frequency",
             "compact_training_metrics",
@@ -805,19 +740,11 @@ class Trainer:
             "save_checkpoint",
             "total_environment_steps",
         }
-        beta_uses_total_horizon = (
-            self.config.critic_value_coefficient_schedule != "constant"
-            and self.config.critic_value_decay_end_step is None
-        )
-        lambda_uses_total_horizon = (
-            self.config.target_consistency_coefficient_schedule != "constant"
-            and self.config.target_consistency_decay_end_step is None
-        )
         rms_uses_total_horizon = (
             self.config.q_regularizer_schedule != "constant"
             and self.config.q_regularizer_decay_end_step is None
         )
-        if beta_uses_total_horizon or lambda_uses_total_horizon or rms_uses_total_horizon:
+        if rms_uses_total_horizon:
             # Without explicit decay ends, T defines a curve; changing it would jump a coefficient.
             allowed_changes.remove("total_environment_steps")
         current = self.config.to_dict()
