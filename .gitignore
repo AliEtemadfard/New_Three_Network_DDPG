@@ -1,0 +1,39 @@
+# Experiment artifacts (keep only the placeholder)
+outputs/*
+outputs_arian/*
+!outputs/.gitkeep
+notebooks/outputs/
+checkpoints/
+*.pt
+*.pth
+MUJOCO_LOG.TXT
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Notebooks and environments
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+.conda/
+
+# Packaging and editor artifacts
+build/
+dist/
+*.egg-info/
+*.whl
+.vscode/
+.idea/
+
+# Temporary logs and plots
+*.log
+*.tmp
+*.temp
+*.png
+!docs/**/*.png
