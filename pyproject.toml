@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "three-network-ddpg"
 version = "0.1.0"
-description = "Notebook-centered Algorithm B with independent cross-bootstrap semi-gradient critics"
+description = "Four-network deterministic actor-critic with scalar replay value memory"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [

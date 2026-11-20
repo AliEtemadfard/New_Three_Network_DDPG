@@ -28,6 +28,8 @@ def four_config():
         checkpoint_frequency=8,
         stability_diagnostic_frequency=0,
         actor_saturation_stop_threshold=None,
+        # This fixture checks raw optimizer directions independently of clipping.
+        gradient_clipping=None,
     )
 
 

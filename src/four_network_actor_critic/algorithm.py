@@ -1,4 +1,4 @@
-"""Two independent policies and two independent cross-bootstrap critics."""
+"""Optimizer, serialization and RNG core for four-network value-memory DDPG."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ from typing import Any
 import torch
 from torch import nn
 
-from three_network_ddpg.networks import Critic, SquashedGaussianActor
+from three_network_ddpg.networks import Actor, Critic
 from three_network_ddpg.replay_buffer import ReplayBatch
 
 from .config import ExperimentConfig
@@ -33,30 +33,28 @@ class Losses:
     target_actor_qt: torch.Tensor
 
 
-def minimum_q(qc: torch.Tensor, qt: torch.Tensor) -> torch.Tensor:
-    """Reference mean-minus-half-gap arithmetic, including its equal-Q subgradient."""
-    return 0.5 * (qc + qt) - 0.5 * (qc - qt).abs()
-
-
 class FourNetworkAlgorithm:
     """All four Adam directions use the same pre-update parameter state."""
 
     def __init__(
         self,
-        actor: SquashedGaussianActor,
+        actor: Actor,
         critic: Critic,
         target_critic: Critic,
-        target_actor: SquashedGaussianActor,
+        target_actor: Actor,
         config: ExperimentConfig,
     ) -> None:
         config.validate()
+        if type(self) is FourNetworkAlgorithm:
+            raise ValueError("Use ValueMemoryDDPG (or Trainer.build) for the value-memory variant")
         self.config = config
         self.actor = actor
         self.critic = critic
         self.target_critic = target_critic
         self.target_actor = target_actor
-        if not all(isinstance(p, SquashedGaussianActor) for p in (actor, target_actor)):
-            raise TypeError("Both policies must be SquashedGaussianActor instances")
+        policy_type = Actor
+        if not all(isinstance(p, policy_type) for p in (actor, target_actor)):
+            raise TypeError("Both policies must be deterministic Actor instances")
         modules = (critic, target_critic, actor, target_actor)
         groups = [set(map(id, m.parameters())) for m in modules]
         storage = [{p.data_ptr() for p in m.parameters()} for m in modules]
@@ -99,115 +97,6 @@ class FourNetworkAlgorithm:
             dtype=observations.dtype,
         ).to(observations.device)
 
-    def sample_policy_action(
-        self,
-        observations: torch.Tensor,
-        *,
-        policy: str = "actor",
-        stream: str = "training",
-        noise: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        if policy not in ("actor", "target_actor"):
-            raise ValueError(f"Unknown policy: {policy}")
-        model = self.actor if policy == "actor" else self.target_actor
-        if noise is None:
-            noise = self._noise(observations, policy, stream)
-        return model.rsample(observations, noise)[0]
-
-    def _target_bootstrap_action(
-        self, observations: torch.Tensor, *, noise: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """Keep target-side noise draws fixed across the two controlled variants."""
-        if noise is None:
-            noise = self._noise(observations, "target_actor", "training")
-        return self.sample_policy_action(
-            observations, policy=self.config.target_critic_bootstrap_policy, noise=noise
-        )
-
-    def compute_losses(self, critic_batch: ReplayBatch, target_batch: ReplayBatch) -> Losses:
-        """Detached cross-backups; the control uses the main Actor in both targets."""
-        bc, bt = critic_batch, target_batch
-        with torch.no_grad():
-            ac_next = self.sample_policy_action(bc.next_observations)
-            at_next = self._target_bootstrap_action(bt.next_observations)
-            yc = bc.rewards.flatten() + self.config.gamma * bc.bootstrap_mask.flatten() * (
-                self.target_critic(bc.next_observations, ac_next).flatten()
-            )
-            yt = bt.rewards.flatten() + self.config.gamma * bt.bootstrap_mask.flatten() * (
-                self.critic(bt.next_observations, at_next).flatten()
-            )
-        lc = 0.5 * (self.critic(bc.observations, bc.actions).flatten() - yc).square().mean()
-        lt = 0.5 * (self.target_critic(bt.observations, bt.actions).flatten() - yt).square().mean()
-
-        # Freeze Q weights only. Q's derivative with respect to action stays live.
-        q_parameters = tuple(self.critic.parameters()) + tuple(self.target_critic.parameters())
-        flags = [p.requires_grad for p in q_parameters]
-        try:
-            for p in q_parameters:
-                p.requires_grad_(False)
-            ac, logpc = self.actor.rsample(
-                bc.observations, self._noise(bc.observations, "actor", "training")
-            )
-            at, logpt = self.target_actor.rsample(
-                bt.observations, self._noise(bt.observations, "target_actor", "training")
-            )
-            qc, qt = self.critic(bc.observations, ac), self.target_critic(bc.observations, ac)
-            tqc, tqt = self.critic(bt.observations, at), self.target_critic(bt.observations, at)
-            la = -minimum_q(qc, qt).mean()
-            lta = -minimum_q(tqc, tqt).mean()
-        finally:
-            for p, flag in zip(q_parameters, flags, strict=True):
-                p.requires_grad_(flag)
-        return Losses(lc, lt, la, lta, yc, yt, ac, at, logpc, logpt, qc, qt, tqc, tqt)
-
-    @torch.no_grad()
-    def _residual_diagnostic(
-        self, batch: ReplayBatch, actor_noise: torch.Tensor, target_actor_noise: torch.Tensor
-    ) -> float:
-        ac = self.sample_policy_action(batch.next_observations, noise=actor_noise)
-        at = self._target_bootstrap_action(batch.next_observations, noise=target_actor_noise)
-        d = (
-            batch.rewards.flatten()
-            + self.config.gamma
-            * batch.bootstrap_mask.flatten()
-            * self.target_critic(batch.next_observations, ac).flatten()
-            - self.critic(batch.observations, batch.actions).flatten()
-        )
-        dp = (
-            batch.rewards.flatten()
-            + self.config.gamma
-            * batch.bootstrap_mask.flatten()
-            * self.critic(batch.next_observations, at).flatten()
-            - self.target_critic(batch.observations, batch.actions).flatten()
-        )
-        return float((0.5 * (d.square() + dp.square()).mean()).cpu())
-
-    @torch.no_grad()
-    def _policy_metrics(
-        self,
-        name: str,
-        observations: torch.Tensor,
-        actions: torch.Tensor,
-        log_probability: torch.Tensor,
-    ) -> dict[str, float]:
-        model = self.actor if name == "actor" else self.target_actor
-        mean, log_std = model.distribution_parameters(observations)
-        deterministic = mean.tanh()
-        normalized = (actions - model.action_bias) / model.action_scale
-        return {
-            f"{name}_policy_std_mean": float(log_std.exp().mean().cpu()),
-            f"{name}_policy_std_min": float(log_std.exp().min().cpu()),
-            f"{name}_policy_log_std_mean": float(log_std.mean().cpu()),
-            f"{name}_policy_entropy_mc": float(-log_probability.mean().cpu()),
-            f"{name}_action_saturation_fraction": float(
-                (deterministic.abs() > 0.95).float().mean().cpu()
-            ),
-            f"{name}_sample_saturation_fraction": float(
-                (normalized.abs() > 0.95).float().mean().cpu()
-            ),
-            f"{name}_mean_tanh_slope": float((1 - deterministic.square()).mean().cpu()),
-        }
-
     def update(
         self,
         critic_batch: ReplayBatch,
@@ -218,7 +107,7 @@ class FourNetworkAlgorithm:
         update_actor: bool = True,
         update_target_actor: bool = True,
         collect_metrics: bool = True,
-        diagnostic_batch: ReplayBatch | None = None,
+        diagnostic_batch: ReplayBatch | tuple[ReplayBatch, ReplayBatch] | None = None,
     ) -> dict[str, float]:
         entries = (
             ("critic", self.critic, self.critic_optimizer, update_critic),
@@ -235,23 +124,28 @@ class FourNetworkAlgorithm:
             optimizer.zero_grad(set_to_none=True)
         diagnostic = None
         if diagnostic_batch is not None:
-            obs = diagnostic_batch.next_observations
-            nc = self._noise(obs, "actor", "diagnostic")
-            nt = self._noise(obs, "target_actor", "diagnostic")
-            diagnostic = (nc, nt, self._residual_diagnostic(diagnostic_batch, nc, nt))
+            dc, dt = (
+                diagnostic_batch
+                if isinstance(diagnostic_batch, tuple)
+                else (diagnostic_batch, diagnostic_batch)
+            )
+            nc = self._noise(dc.next_observations, "actor", "diagnostic")
+            nt = self._noise(dt.next_observations, "target_actor", "diagnostic")
+            diagnostic = (dc, dt, nc, nt, self._residual_diagnostic(dc, nc, nt, dt))
         losses = self.compute_losses(critic_batch, target_batch)
         scalars = (losses.critic, losses.target_critic, losses.actor, losses.target_actor)
         gradients = [
             torch.autograd.grad(loss, tuple(module.parameters())) if due else ()
             for loss, (_, module, _, due) in zip(scalars, entries, strict=True)
         ]
-        # Reject the entire update if even one network's direction is not finite.
         finite = torch.isfinite(torch.stack([loss.detach() for loss in scalars])).all()
         metrics = {}
         for (name, module, _, due), grads in zip(entries, gradients, strict=True):
             if due:
                 for p, grad in zip(module.parameters(), grads, strict=True):
                     p.grad = grad.detach().clone()
+                raw = torch.cat([g.detach().flatten() for g in grads])
+                finite = finite & torch.isfinite(raw).all() & torch.isfinite(raw.norm())
                 if self.config.gradient_clipping is not None:
                     nn.utils.clip_grad_norm_(module.parameters(), self.config.gradient_clipping)
                 flat = torch.cat([p.grad.flatten() for p in module.parameters()])
@@ -300,8 +194,8 @@ class FourNetworkAlgorithm:
             if due:
                 optimizer.step()
         if diagnostic is not None:
-            nc, nt, before = diagnostic
-            after = self._residual_diagnostic(diagnostic_batch, nc, nt)
+            dc, dt, nc, nt, before = diagnostic
+            after = self._residual_diagnostic(dc, nc, nt, dt)
             metrics.update(
                 residual_diagnostic_before=before,
                 residual_diagnostic_after=after,
@@ -310,7 +204,7 @@ class FourNetworkAlgorithm:
         return metrics
 
     def state_dict(self) -> dict[str, Any]:
-        """Complete snapshot; no network is copied or Polyak-updated during learning."""
+        """Snapshot of the four top-level modules, optimizers, and policy RNGs."""
         return copy.deepcopy(
             {
                 "format_version": 1,

@@ -1,4 +1,4 @@
-"""Four independently trained networks; isolated from Algorithm B's training code."""
+"""Two deterministic policies and two own-policy critics with replay value memory."""
 
 from .config import ExperimentConfig
 from .trainer import Trainer, TrainingResult

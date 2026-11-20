@@ -20,8 +20,8 @@ def generate_figures(run_directory: Path) -> tuple[Path, ...]:
             "Deterministic evaluation return",
             ("evaluation_return_mean", "target_actor_evaluation_return_mean"),
         ),
-        ("critic_losses", "Critic half-MSE", ("critic_loss", "target_critic_loss")),
-        ("actor_losses", "Actor loss (-minimum Q)", ("actor_loss", "target_actor_loss")),
+        ("critic_losses", "Critic loss", ("critic_loss", "target_critic_loss")),
+        ("actor_losses", "Actor objective loss", ("actor_loss", "target_actor_loss")),
         (
             "policy_std",
             "Policy standard deviation before tanh",
@@ -41,6 +41,36 @@ def generate_figures(run_directory: Path) -> tuple[Path, ...]:
         ),
         ("q_values", "Replay-action Q mean", ("critic_q_mean", "target_critic_q_mean")),
     )
+    if rows and "actor_action_step_rms" in rows[0]:
+        specifications = tuple(
+            (
+                (
+                    "exploration_noise",
+                    "Collection noise (normalized action units)",
+                    ("actor_exploration_std", "target_actor_exploration_std"),
+                )
+                if name == "policy_std"
+                else (name, title, keys)
+                for name, title, keys in specifications
+            )
+        )
+        specifications += (
+            (
+                "action_step",
+                "Accepted policy action change (RMS)",
+                ("actor_action_step_rms", "target_actor_action_step_rms"),
+            ),
+            (
+                "bootstrap_memory",
+                "Cached and live own-policy bootstrap values",
+                (
+                    "critic_reference_mean",
+                    "critic_live_bootstrap_mean",
+                    "target_critic_reference_mean",
+                    "target_critic_live_bootstrap_mean",
+                ),
+            ),
+        )
     paths = []
     for name, title, keys in specifications:
         fig, ax = plt.subplots(figsize=(8, 4))

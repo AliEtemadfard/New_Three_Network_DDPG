@@ -1,4 +1,4 @@
-"""Fresh runs and explicit continuation of the independent four-network variant."""
+"""Fresh runs and explicit continuation of four-network value-memory DDPG."""
 
 from __future__ import annotations
 
@@ -23,13 +23,15 @@ from three_network_ddpg.evaluation import (
     preview_policy_episode,
     summarize_returns,
 )
-from three_network_ddpg.networks import Critic, SquashedGaussianActor
+from three_network_ddpg.networks import Actor, Critic
 from three_network_ddpg.persistence import atomic_checkpoint, atomic_json, create_run_directory
 
 from .algorithm import FourNetworkAlgorithm
 from .config import ExperimentConfig
 from .plotting import generate_figures
 from .replay import PersistentReplayBuffer
+from .value_memory_ddpg import MEMORY_METRIC_FIELDS, ValueMemoryDDPG
+from .value_memory_replay import ValueMemoryReplayBuffer
 
 NETWORKS = ("critic", "target_critic", "actor", "target_actor")
 COLLECTION_FIELDS = (
@@ -90,7 +92,7 @@ def load_run_config(run_directory: str | Path, *, device: str | None = None) -> 
 
 
 class Trainer:
-    """Main-only or per-step mixed behavior; both policies are evaluated separately."""
+    """Two policy-separated replays; both policies are evaluated separately."""
 
     def __init__(self, config: ExperimentConfig) -> None:
         config.validate()
@@ -98,10 +100,12 @@ class Trainer:
         self.device = config.resolved_device()
         self.algorithm: FourNetworkAlgorithm | None = None
         self.replay_buffer: PersistentReplayBuffer | None = None
+        self.target_replay_buffer: PersistentReplayBuffer | None = None
         self.environment_spec = None
         self._fresh = False
         self._action_rng = np.random.default_rng(config.training_seed)
         self._collection_rng = np.random.default_rng(config.collection_selection_seed)
+        self._warmup_assignment_rng = np.random.default_rng(config.warmup_assignment_seed)
         self._pending_collection_source: str | None = None
 
     def build(self) -> Trainer:
@@ -120,43 +124,52 @@ class Trainer:
             self.config.network_initialization_seeds
         )
 
-        def policy(seed: int, prefix: str) -> SquashedGaussianActor:
+        def policy(seed: int, prefix: str) -> Actor:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(seed)
-                return SquashedGaussianActor(
+                return Actor(
                     spec.observation_dim,
                     spec.action_low,
                     spec.action_high,
                     self.config.hidden_layers,
-                    initial_std=getattr(self.config, f"{prefix}_initial_std"),
-                    log_std_min=getattr(self.config, f"{prefix}_log_std_min"),
-                    log_std_max=getattr(self.config, f"{prefix}_log_std_max"),
                 ).to(self.device)
 
         def critic(seed: int) -> Critic:
             with torch.random.fork_rng(devices=[]):
                 torch.manual_seed(seed)
-                return Critic(spec.observation_dim, spec.action_dim, self.config.hidden_layers).to(
+                cls = Critic
+                return cls(spec.observation_dim, spec.action_dim, self.config.hidden_layers).to(
                     self.device
                 )
 
-        self.algorithm = FourNetworkAlgorithm(
+        algorithm_class = ValueMemoryDDPG
+        self.algorithm = algorithm_class(
             policy(actor_seed, "actor"),
             critic(critic_seed),
             critic(target_seed),
             policy(target_actor_seed, "target_actor"),
             self.config,
         )
-        self.replay_buffer = PersistentReplayBuffer(
-            self.config.replay_capacity,
+        replay_class = ValueMemoryReplayBuffer
+        self.replay_buffer = replay_class(
+            (self.config.replay_capacity + 1) // 2,
             spec.observation_dim,
             spec.action_dim,
             self.device,
-            self.config.training_seed,
+            self.config.critic_replay_sampling_seed,
+            self.config.bootstrap_on_truncation,
+        )
+        self.target_replay_buffer = replay_class(
+            self.config.replay_capacity // 2,
+            spec.observation_dim,
+            spec.action_dim,
+            self.device,
+            self.config.target_replay_sampling_seed,
             self.config.bootstrap_on_truncation,
         )
         self._action_rng = np.random.default_rng(self.config.training_seed)
         self._collection_rng = np.random.default_rng(self.config.collection_selection_seed)
+        self._warmup_assignment_rng = np.random.default_rng(self.config.warmup_assignment_seed)
         self._pending_collection_source = None
         self._fresh = True
         return self
@@ -164,7 +177,7 @@ class Trainer:
     def _require_build(self) -> tuple[FourNetworkAlgorithm, PersistentReplayBuffer]:
         if self.algorithm is None or self.replay_buffer is None:
             raise RuntimeError("Call Trainer(config).build() first")
-        return self.algorithm, self.replay_buffer
+        return (self.algorithm, self.replay_buffer)
 
     def evaluate(self, *, target_actor: bool = False) -> list[float]:
         algorithm, _ = self._require_build()
@@ -194,6 +207,7 @@ class Trainer:
         if (
             not self._fresh
             or len(replay)
+            or (self.target_replay_buffer is not None and len(self.target_replay_buffer))
             or any(getattr(algorithm, f"{name}_optimizer").state for name in NETWORKS)
         ):
             raise RuntimeError("Fresh training requires a newly built, unused Trainer")
@@ -225,11 +239,7 @@ class Trainer:
             "collection_target_actor_steps": 0,
         }
         return self._run(
-            run,
-            state,
-            append=False,
-            show_progress=show_progress,
-            on_progress=on_progress,
+            run, state, append=False, show_progress=show_progress, on_progress=on_progress
         )
 
     def _save(self, path: Path, state: dict[str, Any]) -> None:
@@ -238,14 +248,17 @@ class Trainer:
             path,
             {
                 "checkpoint_format": "four_network_actor_critic_v1",
+                "replay_mode": "policy_separated",
                 "config": self.config.to_dict(),
                 "algorithm": algorithm.state_dict(),
                 "replay": replay.state_dict(),
+                "target_replay": self.target_replay_buffer.state_dict()
+                if self.target_replay_buffer is not None
+                else None,
+                "warmup_assignment_rng": self._warmup_assignment_rng.bit_generator.state,
                 "run_state": dict(state),
                 "action_rng": self._action_rng.bit_generator.state,
                 "collection_rng": self._collection_rng.bit_generator.state,
-                # Behavior actions are selected before each update. Preserve the
-                # unexecuted selector decision instead of skipping it on resume.
                 "pending_collection_source": self._pending_collection_source,
                 "torch_rng": torch.get_rng_state(),
                 "python_rng": random.getstate(),
@@ -271,12 +284,22 @@ class Trainer:
         run = Path(run_directory).resolve()
         selected = Path(checkpoint)
         checkpoint_path = selected if selected.is_absolute() else run / selected
-        # Appending from an older best checkpoint would duplicate/corrupt the timeline.
         if checkpoint_path.resolve() != (run / "checkpoints/last.pt").resolve():
             raise ValueError("In-place continuation requires checkpoints/last.pt")
         payload = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
         if payload.get("checkpoint_format") != "four_network_actor_critic_v1":
             raise ValueError("Not a four-network checkpoint")
+        expected_mode = "policy_separated"
+        if payload.get("replay_mode", "shared") != expected_mode:
+            raise ValueError("Resume replay mode differs; use a fresh run")
+        if (
+            not isinstance(payload.get("target_replay"), dict)
+            or "warmup_assignment_rng" not in payload
+            or "diagnostic_rng" not in payload["replay"]
+            or ("diagnostic_rng" not in payload["target_replay"])
+            or ("collection_sources" not in payload["target_replay"])
+        ):
+            raise ValueError("Separate replay checkpoint lacks buffer/RNG state")
         previous_config = ExperimentConfig.from_mapping(payload["config"])
         allowed = {
             "device",
@@ -293,8 +316,6 @@ class Trainer:
             "save_best_checkpoint",
         }
         current_dict = self.config.to_dict()
-        # Fill new defaults without resolving the historical device: a saved CUDA
-        # run may legitimately be continued on CPU by explicitly overriding it.
         previous_dict = {
             **payload["config"],
             "collection_policy": previous_config.collection_policy,
@@ -309,7 +330,7 @@ class Trainer:
             "collection_rng" not in payload
             or "pending_collection_source" not in payload
             or any(key not in state for key in COLLECTION_FIELDS[:3])
-            or "collection_sources" not in payload["replay"]
+            or ("collection_sources" not in payload["replay"])
         ):
             raise ValueError("Mixed collection checkpoint lacks provenance/selector state")
         if payload.get("pending_collection_source") not in (None, "actor", "target_actor"):
@@ -324,11 +345,13 @@ class Trainer:
         algorithm, replay = self._require_build()
         algorithm.load_state_dict(payload["algorithm"])
         replay.load_state_dict(payload["replay"])
+        if self.target_replay_buffer is not None:
+            self.target_replay_buffer.load_state_dict(payload["target_replay"])
+            self._warmup_assignment_rng.bit_generator.state = payload["warmup_assignment_rng"]
         self._action_rng.bit_generator.state = payload["action_rng"]
         if "collection_rng" in payload:
             self._collection_rng.bit_generator.state = payload["collection_rng"]
         self._pending_collection_source = payload.get("pending_collection_source")
-        # Historical main-only runs did not persist collection counters.
         state.setdefault(
             "collection_warmup_steps", min(state["environment_step"], self.config.warmup_steps)
         )
@@ -345,23 +368,15 @@ class Trainer:
         self._fresh = False
         atomic_json(run / "continuation_config.json", self.config.to_dict())
         return self._run(
-            run,
-            state,
-            append=True,
-            show_progress=show_progress,
-            on_progress=on_progress,
+            run, state, append=True, show_progress=show_progress, on_progress=on_progress
         )
 
     def _select_collection_action(
-        self,
-        observation: np.ndarray,
-        next_step: int,
-        low: np.ndarray,
-        high: np.ndarray,
+        self, observation: np.ndarray, next_step: int, low: np.ndarray, high: np.ndarray
     ) -> tuple[np.ndarray, str]:
         algorithm, _ = self._require_build()
         if next_step <= self.config.warmup_steps:
-            return self._action_rng.uniform(low, high).astype(np.float32), "warmup"
+            return (self._action_rng.uniform(low, high).astype(np.float32), "warmup")
         policy = "actor"
         if self.config.collection_policy == "step_mixture_50_50":
             if self._pending_collection_source is None:
@@ -371,11 +386,10 @@ class Trainer:
             policy = self._pending_collection_source
         with torch.no_grad():
             tensor = torch.as_tensor(
-                np.asarray(observation, dtype=np.float32).reshape(1, -1),
-                device=self.device,
+                np.asarray(observation, dtype=np.float32).reshape(1, -1), device=self.device
             )
             action = algorithm.sample_policy_action(tensor, policy=policy, stream="collection")
-        return action[0].cpu().numpy(), policy
+        return (action[0].cpu().numpy(), policy)
 
     def _run(
         self,
@@ -391,7 +405,7 @@ class Trainer:
         env = make_environment(cfg)
         started = time.perf_counter()
         prior_runtime = state["runtime_seconds"]
-        status, reason = "completed", None
+        status, reason = ("completed", None)
         figure_paths: tuple[Path, ...] = ()
         latest_metrics: dict[str, Any] = {}
 
@@ -412,7 +426,6 @@ class Trainer:
             try:
                 on_progress(event)
             except Exception as error:
-                # Display failures must not discard a long training run.
                 print(f"Live display disabled: {error}. Training metrics continue in {run}.")
                 on_progress = None
 
@@ -422,12 +435,15 @@ class Trainer:
             ) as file:
                 mixed = cfg.collection_policy == "step_mixture_50_50"
                 fields = (*METRIC_FIELDS, *COLLECTION_FIELDS) if mixed else METRIC_FIELDS
+                fields = (*fields, *MEMORY_METRIC_FIELDS)
                 writer = csv.DictWriter(file, fieldnames=fields)
                 if not append:
                     writer.writeheader()
 
                 def write(metrics: dict[str, Any]) -> None:
-                    if any(isinstance(v, float) and not math.isfinite(v) for v in metrics.values()):
+                    if any(
+                        isinstance(v, float) and (not math.isfinite(v)) for v in metrics.values()
+                    ):
                         raise FloatingPointError("Non-finite training/evaluation metric")
                     writer.writerow(
                         {
@@ -443,13 +459,13 @@ class Trainer:
                             **(
                                 {
                                     **{key: state[key] for key in COLLECTION_FIELDS[:3]},
-                                    "collection_target_actor_fraction": (
-                                        state["collection_target_actor_steps"]
-                                        / max(
-                                            1,
-                                            state["collection_actor_steps"]
-                                            + state["collection_target_actor_steps"],
-                                        )
+                                    "collection_target_actor_fraction": state[
+                                        "collection_target_actor_steps"
+                                    ]
+                                    / max(
+                                        1,
+                                        state["collection_actor_steps"]
+                                        + state["collection_target_actor_steps"],
                                     ),
                                 }
                                 if mixed
@@ -460,7 +476,10 @@ class Trainer:
                     file.flush()
 
                 def evaluation() -> dict[str, float]:
-                    main_returns, target_returns = self.evaluate(), self.evaluate(target_actor=True)
+                    main_returns, target_returns = (
+                        self.evaluate(),
+                        self.evaluate(target_actor=True),
+                    )
                     mean, std = summarize_returns(main_returns)
                     target_mean, target_std = summarize_returns(target_returns)
                     state.update(
@@ -472,7 +491,7 @@ class Trainer:
                         raise FloatingPointError("Non-finite evaluation return")
                     if (
                         state["best_evaluation_return_mean"] is None
-                        or mean > (state["best_evaluation_return_mean"])
+                        or mean > state["best_evaluation_return_mean"]
                     ):
                         state.update(
                             best_evaluation_return_mean=mean,
@@ -480,6 +499,16 @@ class Trainer:
                         )
                         if cfg.save_checkpoint and cfg.save_best_checkpoint:
                             self._save(run / "checkpoints/best.pt", state)
+                    if (
+                        state.get("best_target_actor_evaluation_return_mean") is None
+                        or target_mean > state["best_target_actor_evaluation_return_mean"]
+                    ):
+                        state.update(
+                            best_target_actor_evaluation_return_mean=target_mean,
+                            best_target_actor_evaluation_step=state["environment_step"],
+                        )
+                        if cfg.save_checkpoint and cfg.save_best_checkpoint:
+                            self._save(run / "checkpoints/best_target_actor.pt", state)
                     return dict(
                         evaluation_return_mean=mean,
                         evaluation_return_std=std,
@@ -494,41 +523,77 @@ class Trainer:
 
                 def select_action(obs: np.ndarray, next_step: int) -> tuple[np.ndarray, str]:
                     return self._select_collection_action(
-                        obs,
-                        next_step,
-                        env.action_space.low,
-                        env.action_space.high,
+                        obs, next_step, env.action_space.low, env.action_space.high
                     )
 
                 action, source = select_action(observation, state["environment_step"] + 1)
                 for step in range(state["environment_step"] + 1, cfg.total_environment_steps + 1):
                     next_obs, reward, terminated, truncated, _ = env.step(action)
-                    replay.add(
-                        observation, action, reward, next_obs, terminated, truncated, source=source
+                    destination = replay
+                    target_side = source == "target_actor"
+                    if source == "warmup":
+                        target_side = self._warmup_assignment_rng.random() >= 0.5
+                    if target_side:
+                        destination = self.target_replay_buffer
+                    assert destination is not None
+                    memory_options = {}
+                    memory_options = dict(
+                        reference_value=algorithm.initial_reference(
+                            next_obs,
+                            target_side=destination is self.target_replay_buffer,
+                            terminated=terminated,
+                        ),
+                        update_round=algorithm.update_round,
+                    )
+                    destination.add(
+                        observation,
+                        action,
+                        reward,
+                        next_obs,
+                        terminated,
+                        truncated,
+                        source=source,
+                        **memory_options,
                     )
                     state[f"collection_{source}_steps"] += 1
                     self._pending_collection_source = None
                     state["environment_step"] = step
                     observation = env.reset()[0] if terminated or truncated else next_obs
-                    # Preserve B's behavior-action selection before the current update.
                     action, source = select_action(observation, step + 1)
-                    evaluate_now = step % cfg.evaluation_frequency == 0 or step == (
-                        cfg.total_environment_steps
+                    evaluate_now = (
+                        step % cfg.evaluation_frequency == 0 or step == cfg.total_environment_steps
                     )
                     log_now = step % cfg.metrics_frequency == 0 or evaluate_now
                     metrics: dict[str, Any] = {}
-                    if step > cfg.warmup_steps and len(replay) >= cfg.batch_size:
+                    ready = len(replay) >= cfg.batch_size and (
+                        self.target_replay_buffer is None
+                        or len(self.target_replay_buffer) >= cfg.batch_size
+                    )
+                    if step > cfg.warmup_steps and ready:
                         update = state["update_step"] + 1
                         due = {
                             n: update % getattr(cfg, f"{n}_update_frequency") == 0 for n in NETWORKS
                         }
-                        bc, bt = replay.sample(cfg.batch_size), replay.sample(cfg.batch_size)
-                        diagnostic = (
-                            replay.sample(cfg.batch_size)
-                            if cfg.stability_diagnostic_frequency
-                            and step % cfg.stability_diagnostic_frequency == 0
-                            else None
+                        if update <= cfg.actor_learning_starts:
+                            due["actor"] = due["target_actor"] = False
+                        target_replay = (
+                            replay
+                            if self.target_replay_buffer is None
+                            else self.target_replay_buffer
                         )
+                        bc, bt = (
+                            replay.sample(cfg.batch_size),
+                            target_replay.sample(cfg.batch_size),
+                        )
+                        diagnostic = None
+                        if (
+                            cfg.stability_diagnostic_frequency
+                            and step % cfg.stability_diagnostic_frequency == 0
+                        ):
+                            diagnostic = (
+                                replay.sample_diagnostic(cfg.batch_size),
+                                target_replay.sample_diagnostic(cfg.batch_size),
+                            )
                         metrics = algorithm.update(
                             bc,
                             bt,
@@ -545,17 +610,18 @@ class Trainer:
                         if (
                             fraction is not None
                             and cfg.actor_saturation_stop_threshold is not None
-                            and step >= cfg.actor_saturation_stop_minimum_step
+                            and (step >= cfg.actor_saturation_stop_minimum_step)
                         ):
                             state["main_actor_saturation_streak"] = (
                                 state["main_actor_saturation_streak"] + 1
                                 if fraction >= cfg.actor_saturation_stop_threshold
                                 else 0
                             )
-                            if state["main_actor_saturation_streak"] >= (
-                                cfg.actor_saturation_stop_patience
+                            if (
+                                state["main_actor_saturation_streak"]
+                                >= cfg.actor_saturation_stop_patience
                             ):
-                                status, reason = "actor_saturated", "Main Actor saturation guard"
+                                status, reason = ("actor_saturated", "Main Actor saturation guard")
                     if log_now or metrics:
                         write(metrics)
                     state["runtime_seconds"] = prior_runtime + time.perf_counter() - started
@@ -577,9 +643,9 @@ class Trainer:
                     if status != "completed":
                         break
         except KeyboardInterrupt:
-            status, reason = "interrupted", "KeyboardInterrupt"
+            status, reason = ("interrupted", "KeyboardInterrupt")
         except FloatingPointError as error:
-            status, reason = "non_finite", str(error)
+            status, reason = ("non_finite", str(error))
         finally:
             env.close()
         state["runtime_seconds"] = prior_runtime + time.perf_counter() - started
@@ -592,7 +658,18 @@ class Trainer:
             "algorithm_variant": cfg.algorithm_variant,
             "q_objective": cfg.q_objective,
             "actor_objective": cfg.actor_objective,
-            "replay_size": len(replay),
+            "replay_size": len(replay)
+            + (len(self.target_replay_buffer) if self.target_replay_buffer is not None else 0),
+            "replay_mode": "policy_separated",
+            "critic_replay_size": len(replay),
+            "target_replay_size": len(self.target_replay_buffer)
+            if self.target_replay_buffer is not None
+            else 0,
+            "critic_replay_capacity": replay.capacity,
+            "target_replay_capacity": self.target_replay_buffer.capacity
+            if self.target_replay_buffer is not None
+            else 0,
+            "actor_training_states": "observations",
             "replay_saved_in_checkpoint": cfg.save_checkpoint,
             "environment_state_saved": False,
             "continuation_note": (
@@ -605,8 +682,15 @@ class Trainer:
             / max(1, state["collection_actor_steps"] + state["collection_target_actor_steps"]),
             "collection_source_codes": dict(replay.source_codes),
             "critic_bootstrap_policy": "actor",
-            "target_critic_bootstrap_policy": cfg.target_critic_bootstrap_policy,
+            "target_critic_bootstrap_policy": "target_actor",
             "resolved_device": str(self.device),
+            **{
+                "trainable_network_count": 4,
+                "frozen_target_network_count": 0,
+                "critic_semantics": "own deterministic policy with scalar replay references",
+                "reference_storage": "one scalar and refresh round per replay transition",
+            },
+            **{},
         }
         atomic_json(run / "summary.json", summary)
         figure_paths = generate_figures(run)

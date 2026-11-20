@@ -24,19 +24,44 @@ def training_dashboard(run_directory: str | Path):
         rows = list(csv.DictReader(f))
     panels = (
         ("Evaluation return", ("evaluation_return_mean", "target_actor_evaluation_return_mean")),
-        ("Critic half-MSE", ("critic_loss", "target_critic_loss")),
-        ("Actor loss (-minimum Q)", ("actor_loss", "target_actor_loss")),
+        ("Critic loss", ("critic_loss", "target_critic_loss")),
+        ("Actor objective loss", ("actor_loss", "target_actor_loss")),
         ("Replay-action Q mean", ("critic_q_mean", "target_critic_q_mean")),
         ("Policy std before tanh", ("actor_policy_std_mean", "target_actor_policy_std_mean")),
         (
             "Deterministic action saturation",
-            (
-                "actor_action_saturation_fraction",
-                "target_actor_action_saturation_fraction",
-            ),
+            ("actor_action_saturation_fraction", "target_actor_action_saturation_fraction"),
         ),
     )
-    fig, axes = plt.subplots(3, 2, figsize=(12, 10))
+    memory = bool(rows and "actor_action_step_rms" in rows[0])
+    if memory:
+        panels = tuple(
+            (
+                (
+                    "Collection noise (normalized action units)",
+                    ("actor_exploration_std", "target_actor_exploration_std"),
+                )
+                if title == "Policy std before tanh"
+                else (title, keys)
+                for title, keys in panels
+            )
+        )
+        panels += (
+            (
+                "Policy action change per update (RMS)",
+                ("actor_action_step_rms", "target_actor_action_step_rms"),
+            ),
+            (
+                "Cached and live bootstrap values",
+                (
+                    "critic_reference_mean",
+                    "critic_live_bootstrap_mean",
+                    "target_critic_reference_mean",
+                    "target_critic_live_bootstrap_mean",
+                ),
+            ),
+        )
+    fig, axes = plt.subplots(4 if memory else 3, 2, figsize=(12, 13 if memory else 10))
     for ax, (title, keys) in zip(axes.flat, panels, strict=True):
         for key in keys:
             points = [(int(r["environment_step"]), float(r[key])) for r in rows if r.get(key)]
@@ -46,8 +71,8 @@ def training_dashboard(run_directory: str | Path):
         ax.grid(alpha=0.25)
         if ax.lines:
             ax.legend(fontsize=7)
-        if title == "Critic half-MSE" and ax.lines:
-            ax.set_yscale("symlog", linthresh=1e-3)
+        if title == "Critic loss" and ax.lines:
+            ax.set_yscale("symlog", linthresh=0.001)
         if title == "Deterministic action saturation":
             ax.set_ylim(0, 1)
     fig.tight_layout()
@@ -65,7 +90,7 @@ def _duration(seconds: float | None) -> str:
 class NotebookTrainingMonitor:
     """Update one progress display and one plot display, without output flooding."""
 
-    def __init__(self, *, plot_frequency: int = 50_000) -> None:
+    def __init__(self, *, plot_frequency: int = 50000) -> None:
         if type(plot_frequency) is not int or plot_frequency <= 0:
             raise ValueError("plot_frequency must be a positive integer")
         self.plot_frequency = plot_frequency
@@ -78,7 +103,7 @@ class NotebookTrainingMonitor:
     def __call__(self, event: dict[str, Any]) -> None:
         from IPython.display import HTML, display
 
-        step, total = event["environment_step"], event["total_environment_steps"]
+        step, total = (event["environment_step"], event["total_environment_steps"])
         if self._start_step is None:
             self._start_step = step
             self._started_at = time.perf_counter()
@@ -146,16 +171,17 @@ def load_trained_run(
         raise ValueError("Checkpoint must contain exactly four networks")
     trainer = Trainer(config).build()
     algorithm, _ = trainer._require_build()
-    for name in NETWORKS:
-        getattr(algorithm, name).load_state_dict(saved["networks"][name], strict=True)
-    # Intentionally do not restore replay, Adam, or sampling RNG state for viewing.
+    algorithm.load_state_dict(saved)
     trainer._fresh = False
-    return trainer, {
-        "run_directory": run,
-        "checkpoint_path": path,
-        "environment_step": payload["run_state"]["environment_step"],
-        "best_evaluation_return_mean": payload["run_state"]["best_evaluation_return_mean"],
-    }
+    return (
+        trainer,
+        {
+            "run_directory": run,
+            "checkpoint_path": path,
+            "environment_step": payload["run_state"]["environment_step"],
+            "best_evaluation_return_mean": payload["run_state"]["best_evaluation_return_mean"],
+        },
+    )
 
 
 def preview_animation(preview: PolicyPreview, *, frame_stride: int = 5):
@@ -176,11 +202,7 @@ def preview_animation(preview: PolicyPreview, *, frame_stride: int = 5):
 
     fps = max(1.0, preview.suggested_fps / frame_stride)
     animation = FuncAnimation(
-        fig,
-        update,
-        frames=len(preview.frames),
-        interval=1000 / fps,
-        blit=True,
+        fig, update, frames=len(preview.frames), interval=1000 / fps, blit=True
     )
     try:
         return HTML(animation.to_jshtml(fps=fps, default_mode="loop"))

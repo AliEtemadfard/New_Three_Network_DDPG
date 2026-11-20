@@ -37,3 +37,6 @@ dist/
 *.temp
 *.png
 !docs/**/*.png
+
+# Local document exports
+output/

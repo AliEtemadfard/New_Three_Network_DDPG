@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import gymnasium as gym
 import numpy as np
 
-from .config import ExperimentConfig
+from four_network_actor_critic.config import ExperimentConfig
 
 
 @dataclass(frozen=True)
@@ -19,10 +19,7 @@ class EnvironmentSpec:
 
 
 def make_environment(
-    config: ExperimentConfig,
-    *,
-    evaluation: bool = False,
-    render_mode: str | None = None,
+    config: ExperimentConfig, *, evaluation: bool = False, render_mode: str | None = None
 ) -> gym.Env:
     kwargs = {}
     if config.max_episode_steps is not None:

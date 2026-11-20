@@ -7,9 +7,10 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from .config import ExperimentConfig
+from four_network_actor_critic.config import ExperimentConfig
+
 from .environments import make_environment
-from .networks import Actor, SquashedGaussianActor
+from .networks import Actor
 
 
 @dataclass(frozen=True)
@@ -30,14 +31,12 @@ def evaluate_policy(
     *,
     seeds: tuple[int, ...] | None = None,
     stochastic: bool = False,
-    sampling_seed: int = 6_001,
+    sampling_seed: int = 6001,
 ) -> list[float]:
     """Return one undiscounted episode return per explicit seed."""
     evaluation_seeds = config.evaluation_seeds if seeds is None else seeds
-    if stochastic and not isinstance(actor, SquashedGaussianActor):
-        raise ValueError("Stochastic evaluation requires a SquashedGaussianActor")
-    # Local RNG: evaluation cannot advance training/collection/diagnostic streams.
-    generator = torch.Generator(device="cpu").manual_seed(sampling_seed)
+    if stochastic:
+        raise ValueError("Only deterministic evaluation is supported")
     was_training = actor.training
     actor.eval()
     returns: list[float] = []
@@ -54,17 +53,7 @@ def evaluate_policy(
                             np.asarray(observation, dtype=np.float32).reshape(1, -1),
                             device=actor.action_scale.device,
                         )
-                        if stochastic:
-                            noise = torch.randn(
-                                (1, actor.action_scale.numel()),
-                                generator=generator,
-                                dtype=observation_tensor.dtype,
-                            ).to(observation_tensor.device)
-                            action = (
-                                actor.rsample(observation_tensor, noise)[0].squeeze(0).cpu().numpy()
-                            )
-                        else:
-                            action = actor(observation_tensor).squeeze(0).cpu().numpy()
+                        action = actor(observation_tensor).squeeze(0).cpu().numpy()
                         observation, reward, terminated, truncated, _ = env.step(action)
                         episode_return += float(reward)
                         finished = bool(terminated or truncated)
@@ -78,23 +67,17 @@ def evaluate_policy(
 
 def summarize_returns(returns: list[float]) -> tuple[float, float]:
     values = np.asarray(returns, dtype=np.float64)
-    return float(values.mean()), float(values.std(ddof=0))
+    return (float(values.mean()), float(values.std(ddof=0)))
 
 
 def preview_policy_episode(
-    actor: Actor,
-    config: ExperimentConfig,
-    *,
-    seed: int,
-    max_steps: int,
-    frame_stride: int,
+    actor: Actor, config: ExperimentConfig, *, seed: int, max_steps: int, frame_stride: int
 ) -> PolicyPreview:
     """Render one deterministic episode to memory without saving a video."""
     if max_steps <= 0:
         raise ValueError("max_steps must be positive")
     if frame_stride <= 0:
         raise ValueError("frame_stride must be positive")
-
     env = make_environment(config, evaluation=True, render_mode="rgb_array")
     was_training = actor.training
     actor.eval()
@@ -131,7 +114,6 @@ def preview_policy_episode(
     finally:
         env.close()
         actor.train(was_training)
-
     return PolicyPreview(
         frames=tuple(frames),
         episode_return=episode_return,
